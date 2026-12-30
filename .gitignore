@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaged portable builds & archives
+/release/
+
+# Large / third-party runtime binaries (fetched via scripts/fetch-mpv.ps1)
+/resources/mpv/mpv.exe
+/resources/mpv/*.dll
+/resources/mpv/*.exe
+/resources/mpv/*.com
+
+# Ephemeral E2E test captures & local logs
+/tests/e2e/screenshots/
+*.log
+*.tmp
+
+# Local environment / editor files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

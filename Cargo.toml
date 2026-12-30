@@ -1,0 +1,76 @@
+[package]
+name = "kino"
+version = "1.0.0"
+description = "Kino — Pure Rust GPU Emby desktop player with embedded MPV (4K HDR, dual subtitles, Anime4K, danmaku)"
+license = "MIT"
+repository = "https://github.com/vnkgo/kino"
+homepage = "https://github.com/vnkgo/kino"
+readme = "README.md"
+edition = "2021"
+
+[lib]
+name = "kino_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Kino"
+path = "src/main.rs"
+
+[dependencies]
+# Native GPU GUI (OpenGL glow — zero fxc.exe / zero wgpu / zero WebView2)
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+] }
+egui = "0.38.1"
+egui_extras = { version = "0.38.1", features = ["image"] }
+egui-phosphor = { version = "0.15.0", features = ["regular"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+# Async runtime, HTTP pool, DB, crypto, XML, native dialogs
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream", "gzip", "deflate", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+urlencoding = "2"
+raw-window-handle = "0.6"
+dirs = "6"
+thiserror = "2"
+chrono = "0.4"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+quick-xml = "0.37"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true
