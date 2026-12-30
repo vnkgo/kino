@@ -1753,7 +1753,7 @@ impl MpvEngine {
             args.push("--force-window=no".into());
         } else {
             args.push("--force-window=yes".into());
-            args.push("--vo=gpu-next".into());
+            args.push("--vo=gpu-next,gpu,direct3d".into());
             args.push("--gpu-api=d3d11".into());
         }
 

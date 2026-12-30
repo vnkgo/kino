@@ -600,15 +600,20 @@ async fn mock_emby_302_failover_federated_and_real_mpv_e2e() {
         .expect("mpv start_and_play_with_context");
 
     let mut loaded_ok = false;
-    for _ in 0..40 {
+    for _ in 0..100 {
         let st = engine.get_state();
-        if st.running && st.duration > 5.0 && !st.chapter_list.is_empty() {
+        if st.running
+            && st.duration > 5.0
+            && !st.chapter_list.is_empty()
+            && st.video_width > 0
+            && st.time_pos > 0.05
+        {
             loaded_ok = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(loaded_ok, "MPV failed to load mock CDN stream and report duration/chapters");
+    assert!(loaded_ok, "MPV failed to load mock CDN stream and render initial frame");
 
     engine.set_anime4k("mode_ca").expect("set_anime4k mode_ca");
     engine.set_anime4k("off").expect("set_anime4k off");
@@ -618,18 +623,33 @@ async fn mock_emby_302_failover_federated_and_real_mpv_e2e() {
         .add_subtitle(srt_path.to_str().unwrap())
         .expect("add_subtitle external_zh.srt");
 
+    // Allow MPV VO to settle after Anime4K shader toggle and subtitle load before screenshot.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
     let shot_path = engine.screenshot().expect("mpv screenshot command");
     let mut shot_len = 0u64;
-    for _ in 0..20 {
+    for attempt in 0..40 {
         if let Ok(meta) = std::fs::metadata(&shot_path) {
             if meta.len() > 0 {
                 shot_len = meta.len();
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if attempt > 0 && attempt % 5 == 0 {
+            let _ = engine.screenshot_to_path(std::path::Path::new(&shot_path));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert!(shot_len > 0, "expected screenshot PNG > 0 bytes at {shot_path}");
+    let st_diag = engine.get_state();
+    assert!(
+        shot_len > 0,
+        "expected screenshot PNG > 0 bytes at {shot_path} (running={}, vo_size={}x{}, time_pos={:.2}, fps={:.1})",
+        st_diag.running,
+        st_diag.video_width,
+        st_diag.video_height,
+        st_diag.time_pos,
+        st_diag.video_fps
+    );
     let _ = std::fs::remove_file(&shot_path);
 
     engine.stop_with_bus(None, None);
