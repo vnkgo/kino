@@ -55,7 +55,7 @@
 ## 快速开始
 
 ### 方式一：直接下载便携版（推荐）
-1. 前往 [GitHub Releases](https://github.com/vnkgo/kino/releases) 下载 `Kino-v1.0.0-windows-x64.zip`。
+1. 前往 [GitHub Releases](https://github.com/vnkgo/kino/releases) 下载最新版 `Kino-v*-windows-x64.zip`。
 2. 解压到任意目录，双击 `Kino.exe` 即可运行。
 
 ### 方式二：从源码编译（Windows x64）

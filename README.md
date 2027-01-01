@@ -61,7 +61,7 @@ Most desktop Emby clients wrap a full browser runtime (Electron / WebView2), bur
 ## Quick Start
 
 ### Option 1: Portable Release (Recommended)
-1. Download `Kino-v1.0.0-windows-x64.zip` from [GitHub Releases](https://github.com/vnkgo/kino/releases).
+1. Download the latest `Kino-v*-windows-x64.zip` from [GitHub Releases](https://github.com/vnkgo/kino/releases).
 2. Extract anywhere and launch `Kino.exe`.
 3. Click **Add Server** and sign in to your Emby server.
 

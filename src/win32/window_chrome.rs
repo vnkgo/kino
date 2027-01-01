@@ -1024,10 +1024,10 @@ mod tests {
                 class_name.as_ptr(),
                 class_name.as_ptr(),
                 WS_OVERLAPPEDWINDOW,
-                60,
-                60,
-                1200,
-                800,
+                10,
+                10,
+                960,
+                620,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,
@@ -1072,14 +1072,14 @@ mod tests {
             // Stale unregister for vid_a must NOT zero out vid_b.
             unregister_video_hwnd(main_i, vid_a as isize);
 
-            // Resize main window; vid_b must follow because unregister_video_hwnd preserved it.
+            // Resize main window within 1024x768 CI virtual display bounds; vid_b must follow.
             let _ = SetWindowPos(
                 main_hwnd,
                 ptr::null_mut(),
-                60,
-                60,
-                1400,
-                900,
+                10,
+                10,
+                1010,
+                660,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
             let r_main = get_window_rect(main_i);

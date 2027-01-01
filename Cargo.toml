@@ -1,6 +1,6 @@
 [package]
 name = "kino"
-version = "1.0.0"
+version = "1.0.1"
 description = "Kino — Pure Rust GPU Emby desktop player with embedded MPV (4K HDR, dual subtitles, Anime4K, danmaku)"
 license = "MIT"
 repository = "https://github.com/vnkgo/kino"
