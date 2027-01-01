@@ -247,6 +247,7 @@ struct ActiveMpv {
 pub struct MpvEngine {
     active: Mutex<Option<ActiveMpv>>,
     state: Arc<Mutex<MpvStateSnapshot>>,
+    launch_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for MpvEngine {
@@ -254,6 +255,7 @@ impl Default for MpvEngine {
         Self {
             active: Mutex::new(None),
             state: Arc::new(Mutex::new(MpvStateSnapshot::default())),
+            launch_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -1625,6 +1627,7 @@ impl MpvEngine {
         settings: &PlayerSettings,
         req: MpvPlayRequest,
     ) -> Result<(), String> {
+        let _launch_guard = self.launch_lock.lock().await;
         self.stop_with_bus(ctx.event_bus.as_ref(), ctx.event_sink.as_ref());
 
         let (owned_video_host, resolved_wid): (Option<VideoHost>, Option<isize>) =

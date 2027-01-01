@@ -5,7 +5,7 @@ mod imp {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
@@ -15,15 +15,16 @@ mod imp {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-        GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
-        HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS,
-        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-        WINDOWPLACEMENT, WM_GETMINMAXINFO, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-        WM_SIZE, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_THICKFRAME,
+        EnumChildWindows, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+        IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_ASYNCWINDOWPOS,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, WINDOWPLACEMENT,
+        WM_GETMINMAXINFO, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZE, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_THICKFRAME,
     };
 
     const SUBCLASS_ID: usize = 0x4E45_5256; // "NERV"
@@ -97,12 +98,78 @@ mod imp {
         }
     }
 
+    #[repr(C)]
+    struct ChildResizeTarget {
+        w: i32,
+        h: i32,
+    }
+
+    unsafe extern "system" fn sync_video_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let target = &*(lparam as *const ChildResizeTarget);
+        let mut cr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(hwnd, &mut cr) != 0 {
+            let cw = cr.right - cr.left;
+            let ch = cr.bottom - cr.top;
+            if cw != target.w || ch != target.h {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    target.w,
+                    target.h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        1
+    }
+
+    pub fn get_client_screen_rect(hwnd: isize) -> Option<[i32; 4]> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) == 0 || IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
+                return None;
+            }
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(h, &mut client) == 0 {
+                return None;
+            }
+            let w = client.right - client.left;
+            let h_px = client.bottom - client.top;
+            if w <= 0 || h_px <= 0 {
+                return None;
+            }
+            let mut top_left = POINT { x: 0, y: 0 };
+            if ClientToScreen(h, &mut top_left) == 0 {
+                return None;
+            }
+            Some([top_left.x, top_left.y, w, h_px])
+        }
+    }
+
     pub fn sync_children(main_hwnd: isize, video_hwnd: isize, overlay_hwnd: isize) {
         if main_hwnd == 0 {
             return;
         }
         unsafe {
             let h_main = main_hwnd as HWND;
+            if IsWindow(h_main) == 0 {
+                return;
+            }
             let minimized = IsIconic(h_main) != 0;
 
             let mut client = RECT {
@@ -116,33 +183,79 @@ mod imp {
             }
             let w = (client.right - client.left).max(0);
             let h = (client.bottom - client.top).max(0);
+            let mut top_left = POINT { x: 0, y: 0 };
+            let have_origin = ClientToScreen(h_main, &mut top_left) != 0;
 
-            if video_hwnd != 0 {
+            if video_hwnd != 0 && IsWindow(video_hwnd as HWND) != 0 {
                 let h_vid = video_hwnd as HWND;
                 if minimized || w == 0 || h == 0 {
-                    let _ = ShowWindow(h_vid, SW_HIDE);
+                    if IsWindowVisible(h_vid) != 0 {
+                        let _ = ShowWindow(h_vid, SW_HIDE);
+                    }
                 } else {
-                    let _ = ShowWindow(h_vid, SW_SHOWNA);
-                    let _ = SetWindowPos(
+                    if IsWindowVisible(h_vid) == 0 {
+                        let _ = ShowWindow(h_vid, SW_SHOWNA);
+                    }
+                    let mut vwr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let needs_resize = if GetWindowRect(h_vid, &mut vwr) != 0 && have_origin {
+                        vwr.left != top_left.x
+                            || vwr.top != top_left.y
+                            || (vwr.right - vwr.left) != w
+                            || (vwr.bottom - vwr.top) != h
+                    } else {
+                        true
+                    };
+                    if needs_resize {
+                        let _ = SetWindowPos(
+                            h_vid,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                    // Also keep mpv's own inner child window aligned if it lagged behind video_hwnd.
+                    let target = ChildResizeTarget { w, h };
+                    let _ = EnumChildWindows(
                         h_vid,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                        Some(sync_video_child_proc),
+                        &target as *const ChildResizeTarget as LPARAM,
                     );
                 }
             }
 
-            if overlay_hwnd != 0 {
+            if overlay_hwnd != 0 && IsWindow(overlay_hwnd as HWND) != 0 {
                 let h_ov = overlay_hwnd as HWND;
                 if minimized || w == 0 || h == 0 {
-                    let _ = ShowWindow(h_ov, SW_HIDE);
-                } else {
-                    let mut top_left = POINT { x: 0, y: 0 };
-                    if ClientToScreen(h_main, &mut top_left) != 0 {
+                    if IsWindowVisible(h_ov) != 0 {
+                        let _ = ShowWindow(h_ov, SW_HIDE);
+                    }
+                } else if have_origin {
+                    if IsWindowVisible(h_ov) == 0 {
                         let _ = ShowWindow(h_ov, SW_SHOWNA);
+                    }
+                    let mut owr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let needs_sync = if GetWindowRect(h_ov, &mut owr) != 0 {
+                        owr.left != top_left.x
+                            || owr.top != top_left.y
+                            || (owr.right - owr.left) != w
+                            || (owr.bottom - owr.top) != h
+                    } else {
+                        true
+                    };
+                    if needs_sync {
                         let _ = SetWindowPos(
                             h_ov,
                             std::ptr::null_mut(),
@@ -311,8 +424,59 @@ mod imp {
     pub fn register_video_hwnd(main_hwnd: isize, video_hwnd: isize) {
         if let Ok(map) = states_map().lock() {
             if let Some(st) = map.get(&main_hwnd) {
-                st.video_hwnd.store(video_hwnd, Ordering::Relaxed);
+                st.video_hwnd.store(video_hwnd, Ordering::Release);
             }
+        }
+    }
+
+    pub fn unregister_video_hwnd(main_hwnd: isize, expected_video_hwnd: isize) {
+        if expected_video_hwnd == 0 {
+            return;
+        }
+        if let Ok(map) = states_map().lock() {
+            if let Some(st) = map.get(&main_hwnd) {
+                let _ = st.video_hwnd.compare_exchange(
+                    expected_video_hwnd,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+    }
+
+    pub fn ensure_theater_sync(main_hwnd: isize, video_hwnd: isize, overlay_hwnd: isize) {
+        if main_hwnd == 0 {
+            return;
+        }
+        let (eff_vid, eff_ov) = if let Ok(map) = states_map().lock() {
+            if let Some(st) = map.get(&main_hwnd) {
+                if video_hwnd != 0 {
+                    st.video_hwnd.store(video_hwnd, Ordering::Release);
+                }
+                if overlay_hwnd != 0 {
+                    st.overlay_hwnd.store(overlay_hwnd, Ordering::Release);
+                }
+                (
+                    if video_hwnd != 0 {
+                        video_hwnd
+                    } else {
+                        st.video_hwnd.load(Ordering::Acquire)
+                    },
+                    if overlay_hwnd != 0 {
+                        overlay_hwnd
+                    } else {
+                        st.overlay_hwnd.load(Ordering::Acquire)
+                    },
+                )
+            } else {
+                (video_hwnd, overlay_hwnd)
+            }
+        } else {
+            (video_hwnd, overlay_hwnd)
+        };
+        if eff_vid != 0 || eff_ov != 0 {
+            sync_children(main_hwnd, eff_vid, eff_ov);
         }
     }
 
@@ -382,7 +546,11 @@ mod imp {
                 mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(hmon, &mut mi) != 0 {
                     let cur_style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
-                    SetWindowLongPtrW(h, GWL_STYLE, (cur_style & !WS_THICKFRAME) as isize);
+                    SetWindowLongPtrW(
+                        h,
+                        GWL_STYLE,
+                        (cur_style & !(WS_THICKFRAME | WS_MAXIMIZE)) as isize,
+                    );
                     apply_rounded_corners(h, false);
                     let _ = SetWindowPos(
                         h,
@@ -393,6 +561,13 @@ mod imp {
                         mi.rcMonitor.bottom - mi.rcMonitor.top,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                }
+                if let Some(ref st) = state_arc {
+                    let vid = st.video_hwnd.load(Ordering::Acquire);
+                    let ov = st.overlay_hwnd.load(Ordering::Acquire);
+                    if vid != 0 || ov != 0 {
+                        sync_children(hwnd, vid, ov);
+                    }
                 }
             } else {
                 let cur_style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
@@ -419,6 +594,13 @@ mod imp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
+                if let Some(ref st) = state_arc {
+                    let vid = st.video_hwnd.load(Ordering::Acquire);
+                    let ov = st.overlay_hwnd.load(Ordering::Acquire);
+                    if vid != 0 || ov != 0 {
+                        sync_children(hwnd, vid, ov);
+                    }
+                }
             }
         }
     }
@@ -613,6 +795,32 @@ pub fn register_video_hwnd(main_hwnd: isize, video_hwnd: isize) {
     let _ = (main_hwnd, video_hwnd);
 }
 
+pub fn unregister_video_hwnd(main_hwnd: isize, expected_video_hwnd: isize) {
+    #[cfg(windows)]
+    imp::unregister_video_hwnd(main_hwnd, expected_video_hwnd);
+    #[cfg(not(windows))]
+    let _ = (main_hwnd, expected_video_hwnd);
+}
+
+pub fn ensure_theater_sync(main_hwnd: isize, video_hwnd: isize, overlay_hwnd: isize) {
+    #[cfg(windows)]
+    imp::ensure_theater_sync(main_hwnd, video_hwnd, overlay_hwnd);
+    #[cfg(not(windows))]
+    let _ = (main_hwnd, video_hwnd, overlay_hwnd);
+}
+
+pub fn get_client_screen_rect(hwnd: isize) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        imp::get_client_screen_rect(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
 pub fn register_overlay_hwnd(main_hwnd: isize, overlay_hwnd: isize) {
     #[cfg(windows)]
     imp::register_overlay_hwnd(main_hwnd, overlay_hwnd);
@@ -782,6 +990,122 @@ mod tests {
             assert_eq!(restored[2], 1000);
             assert_eq!(restored[3], 700);
             DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn unregister_video_hwnd_preserves_newer_handle_and_ensure_sync_heals_drift() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_CHILD, WS_VISIBLE,
+        };
+        let class_name: Vec<u16> = "NervTestChromeHost\0".encode_utf16().collect();
+        unsafe {
+            let hinst: HINSTANCE = ptr::null_mut();
+            TEST_CLASS_ONCE.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(dummy_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: ptr::null_mut(),
+                    hCursor: ptr::null_mut(),
+                    hbrBackground: ptr::null_mut(),
+                    lpszMenuName: ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+            });
+
+            let main_hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                60,
+                60,
+                1200,
+                800,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            assert!(!main_hwnd.is_null());
+            let main_i = main_hwnd as isize;
+            install_chrome(main_i).expect("install_chrome");
+
+            let vid_a = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                main_hwnd,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            let vid_b = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                main_hwnd,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            assert!(!vid_a.is_null() && !vid_b.is_null());
+
+            register_video_hwnd(main_i, vid_a as isize);
+            register_video_hwnd(main_i, vid_b as isize);
+            // Stale unregister for vid_a must NOT zero out vid_b.
+            unregister_video_hwnd(main_i, vid_a as isize);
+
+            // Resize main window; vid_b must follow because unregister_video_hwnd preserved it.
+            let _ = SetWindowPos(
+                main_hwnd,
+                ptr::null_mut(),
+                60,
+                60,
+                1400,
+                900,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let r_main = get_window_rect(main_i);
+            let r_vid_b = get_window_rect(vid_b as isize);
+            assert_eq!(r_vid_b[2], r_main[2]);
+            assert_eq!(r_vid_b[3], r_main[3]);
+
+            // Manually shrink vid_b to simulate drift and verify ensure_theater_sync heals it.
+            let _ = SetWindowPos(
+                vid_b,
+                ptr::null_mut(),
+                0,
+                0,
+                500,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            ensure_theater_sync(main_i, vid_b as isize, 0);
+            let healed = get_window_rect(vid_b as isize);
+            assert_eq!(healed[2], r_main[2]);
+            assert_eq!(healed[3], r_main[3]);
+
+            unregister_video_hwnd(main_i, vid_b as isize);
+            DestroyWindow(vid_b);
+            DestroyWindow(vid_a);
+            DestroyWindow(main_hwnd);
         }
     }
 }

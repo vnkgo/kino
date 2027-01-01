@@ -11,8 +11,9 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SetWindowLongPtrW, GWLP_HWNDPARENT, HTTRANSPARENT, WM_NCDESTROY,
-        WM_NCHITTEST,
+        GetWindowRect, PostMessageW, SetWindowLongPtrW, GWLP_HWNDPARENT, HTTRANSPARENT,
+        SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY,
+        WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
     };
 
     const OVERLAY_SUBCLASS_ID: usize = 0x4E4F_564C; // "NOVL"
@@ -63,6 +64,37 @@ mod imp {
                             || y >= rect.bottom - border
                         {
                             return HTTRANSPARENT as LRESULT;
+                        }
+                    }
+                }
+                DefSubclassProc(hwnd, umsg, wparam, lparam)
+            }
+            WM_SYSCOMMAND => {
+                let cmd = (wparam & 0xFFF0) as u32;
+                if cmd == SC_MAXIMIZE || cmd == SC_RESTORE || cmd == SC_MINIMIZE {
+                    // Forward maximize/restore/minimize (e.g. Win+Up, Snap) to main_hwnd so
+                    // overlay_hwnd never expands or shrinks independently of video_hwnd.
+                    let _ = PostMessageW(state.main_hwnd as HWND, WM_SYSCOMMAND, wparam, lparam);
+                    return 0;
+                }
+                DefSubclassProc(hwnd, umsg, wparam, lparam)
+            }
+            WM_WINDOWPOSCHANGING => {
+                if lparam != 0 {
+                    if let Some([mx, my, mw, mh]) =
+                        window_chrome::get_client_screen_rect(state.main_hwnd)
+                    {
+                        let wp = &mut *(lparam as *mut WINDOWPOS);
+                        let moving = (wp.flags & SWP_NOMOVE) == 0;
+                        let sizing = (wp.flags & SWP_NOSIZE) == 0;
+                        if (moving && (wp.x != mx || wp.y != my))
+                            || (sizing && (wp.cx != mw || wp.cy != mh))
+                        {
+                            wp.x = mx;
+                            wp.y = my;
+                            wp.cx = mw;
+                            wp.cy = mh;
+                            wp.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
                         }
                     }
                 }
@@ -302,6 +334,88 @@ mod tests {
             let lp_center = ((rect[1] + 300) << 16) | ((rect[0] + 400) & 0xFFFF);
             let hit_center = SendMessageW(ovl_hwnd, WM_NCHITTEST, 0, lp_center as LPARAM);
             assert_ne!(hit_center, -1);
+
+            unbind_overlay(main_i, ovl_i);
+            DestroyWindow(ovl_hwnd);
+            DestroyWindow(main_hwnd);
+        }
+    }
+
+    #[test]
+    fn overlay_independent_resize_clamped_to_main_client_rect() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNA,
+        };
+        let class_name: Vec<u16> = "NervTestOvlHost\0".encode_utf16().collect();
+        unsafe {
+            let hinst: HINSTANCE = ptr::null_mut();
+            TEST_OVL_CLASS_ONCE.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(dummy_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: ptr::null_mut(),
+                    hCursor: ptr::null_mut(),
+                    hbrBackground: ptr::null_mut(),
+                    lpszMenuName: ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+            });
+
+            let main_hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                800,
+                600,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            let ovl_hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_POPUP,
+                120,
+                120,
+                800,
+                600,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            assert!(!main_hwnd.is_null() && !ovl_hwnd.is_null());
+
+            let main_i = main_hwnd as isize;
+            let ovl_i = ovl_hwnd as isize;
+            window_chrome::install_chrome(main_i).unwrap();
+            let _ = ShowWindow(main_hwnd, SW_SHOWNA);
+            bind_overlay(main_i, ovl_i).expect("bind_overlay");
+
+            let expected = window_chrome::get_client_screen_rect(main_i).expect("main client rect");
+            // Attempt to expand overlay_hwnd independently (e.g. Win+Up / stray Snap)
+            let _ = SetWindowPos(
+                ovl_hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                1920,
+                1080,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let actual = window_chrome::get_window_rect(ovl_i);
+            assert_eq!(actual, expected, "overlay_hwnd must stay locked to main_hwnd client rect");
 
             unbind_overlay(main_i, ovl_i);
             DestroyWindow(ovl_hwnd);

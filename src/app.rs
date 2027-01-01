@@ -4229,8 +4229,20 @@ impl NervCinemaApp {
 
         let keep_episodes_drawer =
             self.theater.active && (self.theater.episodes_drawer_open || preserve_episodes_drawer);
+        let keep_fullscreen = self.theater.active && self.theater.is_fullscreen;
+        let keep_pip = self.theater.active && self.theater.is_pip;
+        let keep_always_on_top = self.theater.active && self.theater.always_on_top;
+        let keep_show_stats = if self.theater.active {
+            self.theater.show_stats
+        } else {
+            true
+        };
         let mut theater = TheaterPlayerState::default();
         theater.active = true;
+        theater.is_fullscreen = keep_fullscreen;
+        theater.is_pip = keep_pip;
+        theater.always_on_top = keep_always_on_top;
+        theater.show_stats = keep_show_stats;
         theater.server_id = server_id.clone().unwrap_or_default();
         theater.item_id = item_id;
         theater.series_id = series_id;
@@ -5716,6 +5728,9 @@ impl NervCinemaApp {
                 self.theater.is_fullscreen = !self.theater.is_fullscreen;
                 if let Some(hwnd) = self.main_hwnd {
                     window_chrome::set_fullscreen(hwnd, self.theater.is_fullscreen);
+                    let active_vh = self.mpv.active_video_hwnd().unwrap_or(0);
+                    let ov_h = self.overlay_hwnd.unwrap_or(0);
+                    window_chrome::ensure_theater_sync(hwnd, active_vh, ov_h);
                 }
             }
             TheaterAction::TogglePip => {
@@ -5978,6 +5993,9 @@ impl NervCinemaApp {
             TheaterAction::ToggleMaximizeWindow => {
                 if let Some(hwnd) = self.main_hwnd {
                     window_chrome::toggle_maximize(hwnd);
+                    let active_vh = self.mpv.active_video_hwnd().unwrap_or(0);
+                    let ov_h = self.overlay_hwnd.unwrap_or(0);
+                    window_chrome::ensure_theater_sync(hwnd, active_vh, ov_h);
                 }
             }
             TheaterAction::CloseWindow => {
@@ -7081,8 +7099,24 @@ impl eframe::App for NervCinemaApp {
             }
 
             if self.theater.active && self.theater.mpv_state.embedded {
-                // Keep main_hwnd client clear transparent / untouched over video_hwnd;
-                // render all HUD, danmaku, OSD & dialogs inside synchronized transparent overlay viewport.
+                // Paint solid cinema black behind WS_CLIPCHILDREN video_hwnd so the desktop
+                // can never flash through during resizes or episode transitions, while keeping
+                // the separate overlay viewport 100% alpha-transparent.
+                ui.painter().rect_filled(
+                    ctx.content_rect(),
+                    egui::epaint::CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+
+                // Self-heal video_hwnd, mpv's inner child window, and overlay_hwnd alignment
+                // against main_hwnd's exact client area (zero-cost no-op when already aligned).
+                if let Some(main_h) = self.main_hwnd {
+                    let active_vh = self.mpv.active_video_hwnd().unwrap_or(0);
+                    let ov_h = self.overlay_hwnd.unwrap_or(0);
+                    window_chrome::ensure_theater_sync(main_h, active_vh, ov_h);
+                }
+
+                // Render all HUD, danmaku, OSD & dialogs inside synchronized transparent overlay viewport.
                 let (main_pos, main_size, is_minimized) = ctx.input(|i| {
                     let vp = i.viewport();
                     let pos = vp.inner_rect.map(|r| r.min).unwrap_or(pos2(0.0, 0.0));

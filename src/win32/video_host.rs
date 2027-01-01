@@ -11,9 +11,9 @@ mod imp {
         GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
         IsWindow, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, TranslateMessage, GWLP_HINSTANCE, GWL_STYLE, HTTRANSPARENT, MSG,
-        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_APP, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_CHILD,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        SW_SHOWNA, WM_APP, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
     };
 
     const WM_CREATE_HOST: u32 = WM_APP + 0x41;
@@ -293,7 +293,7 @@ mod imp {
 
     impl Drop for VideoHost {
         fn drop(&mut self) {
-            window_chrome::register_video_hwnd(self.main_hwnd, 0);
+            window_chrome::unregister_video_hwnd(self.main_hwnd, self.video_hwnd);
             let main_alive = self.main_hwnd != 0 && unsafe { IsWindow(self.main_hwnd as HWND) != 0 };
             if self.video_hwnd != 0 {
                 let cur_tid = unsafe { GetCurrentThreadId() };
@@ -355,14 +355,11 @@ mod imp {
                             drop(Box::from_raw(req));
                             let _ = DestroyWindow(self.video_hwnd as HWND);
                         }
-                    } else if reply_rx.recv_timeout(Duration::from_millis(200)).is_err() {
-                        if let Ok(mut slot) = pump_thread_slot().lock() {
-                            if *slot == Some(self.owning_tid) {
-                                *slot = None;
-                            }
-                        }
+                    } else if reply_rx.recv_timeout(Duration::from_millis(800)).is_err() {
+                        // Do not kill the shared pump thread while main_hwnd is still alive,
+                        // as a newer VideoHost may be hosted on it.
                         unsafe {
-                            let _ = PostThreadMessageW(self.owning_tid, WM_QUIT, 0, 0);
+                            let _ = ShowWindow(self.video_hwnd as HWND, SW_HIDE);
                         }
                     }
                 }
@@ -378,28 +375,7 @@ mod imp {
         if main_hwnd == 0 || video_hwnd == 0 {
             return;
         }
-        unsafe {
-            let mut client = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(main_hwnd as HWND, &mut client) == 0 {
-                return;
-            }
-            let w = (client.right - client.left).max(1);
-            let h = (client.bottom - client.top).max(1);
-            let _ = SetWindowPos(
-                video_hwnd as HWND,
-                std::ptr::null_mut(),
-                0,
-                0,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-            );
-        }
+        window_chrome::sync_children(main_hwnd, video_hwnd, 0);
     }
 
     pub fn set_visible(video_hwnd: isize, visible: bool) {
