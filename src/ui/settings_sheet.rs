@@ -301,11 +301,19 @@ fn format_bytes_human(bytes: u64) -> String {
 }
 
 fn cinepulse_section_header(ui: &mut Ui, tokens: &ThemeTokens, icon: &str, title: &str) {
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = spacing::GUTTER_SM;
-        ui.label(RichText::new(icon).size(18.0).color(tokens.primary));
-        ui.label(typography::headline_md(title, tokens.text));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(icon)
+                .size(14.5)
+                .color(tokens.muted),
+        );
+        ui.label(
+            RichText::new(title)
+                .font(crate::ui::fonts::medium_font(13.5))
+                .color(tokens.text.gamma_multiply(0.92)),
+        );
     });
 }
 
@@ -314,7 +322,7 @@ fn cinepulse_grouped_card(tokens: &ThemeTokens) -> Frame {
 }
 
 fn cinepulse_row_padding() -> Margin {
-    Margin::symmetric(16, 14)
+    Margin::symmetric(16, 11)
 }
 
 fn cinepulse_switch_row(
@@ -331,7 +339,7 @@ fn cinepulse_switch_row(
             let text_w = (ui.available_width() - 60.0).max(160.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(typography::title_md(title, tokens.text));
                 if !subtitle.is_empty() {
                     ui.label(typography::body_sm(subtitle, tokens.muted));
@@ -372,7 +380,7 @@ fn cinepulse_dropdown_row(
                     id_salt,
                     selected_label,
                     (avail - 4.0).max(160.0),
-                    34.0,
+                    30.0,
                     false,
                     tokens,
                     build_menu,
@@ -383,7 +391,7 @@ fn cinepulse_dropdown_row(
                 let text_w = (avail - w - 16.0).max(160.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(typography::title_md(title, tokens.text));
                     if !subtitle.is_empty() {
                         ui.label(typography::body_sm(subtitle, tokens.muted));
@@ -395,7 +403,7 @@ fn cinepulse_dropdown_row(
                         id_salt,
                         selected_label,
                         w,
-                        34.0,
+                        30.0,
                         false,
                         tokens,
                         build_menu,
@@ -450,7 +458,7 @@ fn cinepulse_slider_row<Num: egui::emath::Numeric>(
                 let text_w = (avail - 230.0).max(160.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(typography::title_md(title, tokens.text));
                     if !subtitle.is_empty() {
                         ui.label(typography::body_sm(subtitle, tokens.muted));
@@ -594,9 +602,10 @@ fn anime4k_options(lang: UiLang) -> [(&'static str, &'static str); 10] {
     ]
 }
 
-fn sub_font_options(lang: UiLang) -> [(&'static str, &'static str); 7] {
+fn sub_font_options(lang: UiLang) -> [(&'static str, &'static str); 8] {
     [
-        ("auto", tr(lang, "自动推荐 (Noto Sans SC / 华文细黑)", "Auto (Noto Sans SC / STXihei)")),
+        ("auto", tr(lang, "自动推荐 (MiSans / Noto Sans SC)", "Auto (MiSans / Noto Sans SC)")),
+        ("MiSans Medium", tr(lang, "小米 MiSans Medium (推荐)", "MiSans Medium")),
         ("Noto Sans SC Medium", "Noto Sans SC Medium"),
         ("Source Han Sans SC", "Source Han Sans SC"),
         ("STXihei", tr(lang, "华文细黑 (STXihei)", "STXihei")),
@@ -674,11 +683,12 @@ fn render_tab_bar(ui: &mut Ui, tokens: &ThemeTokens, state: &mut SettingsSheetSt
                 0.15,
             ));
             let text = format!("{icon} {lbl}");
+            let pill_font = crate::ui::fonts::medium_font(12.0);
             let galley = ui
                 .painter()
-                .layout_no_wrap(text.clone(), FontId::proportional(12.5), Color32::WHITE);
-            let w = galley.size().x + 22.0;
-            let h = (galley.size().y + 10.0).max(30.0);
+                .layout_no_wrap(text.clone(), pill_font.clone(), Color32::WHITE);
+            let w = galley.size().x + 20.0;
+            let h = (galley.size().y + 10.0).max(28.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
                 resp.id.with("hover"),
@@ -697,20 +707,21 @@ fn render_tab_bar(ui: &mut Ui, tokens: &ThemeTokens, state: &mut SettingsSheetSt
                 let p = ui.painter();
                 p.rect(
                     rect,
-                    CornerRadius::same(16),
+                    CornerRadius::same(14),
                     bg,
                     Stroke::new(1.0, border_col),
                     egui::epaint::StrokeKind::Inside,
                 );
-                let fg_galley = p.layout_no_wrap(text, FontId::proportional(12.5), fg);
-                p.galley(
+                let fg_galley = p.layout_no_wrap(text, pill_font, fg);
+                let draw_pos = if fg_galley.mesh_bounds.is_positive() {
+                    rect.center() - fg_galley.mesh_bounds.center().to_vec2()
+                } else {
                     pos2(
                         rect.center().x - fg_galley.size().x * 0.5,
                         rect.center().y - fg_galley.size().y * 0.5,
-                    ),
-                    fg_galley,
-                    fg,
-                );
+                    )
+                };
+                p.galley(draw_pos, fg_galley, fg);
             }
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 state.active_tab = tab_id;
@@ -3052,15 +3063,14 @@ pub fn render_settings_page(
                     ui.set_width((full_w - side_margin * 2.0).max(260.0));
                     ui.spacing_mut().item_spacing.y = spacing::GUTTER_MD;
 
-                    // Page Header (`36px` bold + subtitle + saved status pill)
+                    // Page Header (`21px` bold desktop heading + subtitle + saved status pill)
                     ui.horizontal_top(|ui| {
                         let header_w = (ui.available_width() - 160.0).max(220.0);
                         ui.vertical(|ui| {
                             ui.set_max_width(header_w);
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(typography::display_lg(
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(typography::headline_lg(
                                 tr(lang, "播放器设置", "Player Settings"),
-                                narrow,
                                 tokens.text,
                             ));
                             ui.label(typography::body_md(

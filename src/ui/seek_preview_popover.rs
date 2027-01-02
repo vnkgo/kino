@@ -202,9 +202,19 @@ pub fn render_seek_preview_popover(
                             }
 
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                let liquid_glass =
+                                    tokens.mode.is_dark() && tokens.glass_strong_tint.a() < 220;
                                 Frame::new()
-                                    .fill(tokens.surface)
-                                    .stroke(Stroke::new(1.0, tokens.border))
+                                    .fill(if liquid_glass {
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    } else {
+                                        tokens.surface
+                                    })
+                                    .stroke(if liquid_glass {
+                                        Stroke::NONE
+                                    } else {
+                                        Stroke::new(1.0, tokens.border)
+                                    })
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::symmetric(10, 3))
                                     .show(ui, |ui| {

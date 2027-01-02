@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   startMockEmbyCluster,
@@ -61,6 +62,68 @@ async function run() {
     assert.equal(imgRes.headers.get("content-type"), "image/png");
     const imgBuf = Buffer.from(await imgRes.arrayBuffer());
     assert.deepEqual(imgBuf.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    // 4b. Transparent RGBA PNG Logos & 404 fallback
+    const parsePngAlphaStats = (pngBuf) => {
+      assert.deepEqual(pngBuf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      let pos = 8;
+      let width = 0;
+      let height = 0;
+      let colorType = 0;
+      const idatParts = [];
+      while (pos + 8 <= pngBuf.length) {
+        const len = pngBuf.readUInt32BE(pos);
+        const type = pngBuf.subarray(pos + 4, pos + 8).toString("ascii");
+        const data = pngBuf.subarray(pos + 8, pos + 8 + len);
+        if (type === "IHDR") {
+          width = data.readUInt32BE(0);
+          height = data.readUInt32BE(4);
+          colorType = data[9];
+        } else if (type === "IDAT") {
+          idatParts.push(data);
+        } else if (type === "IEND") {
+          break;
+        }
+        pos += 12 + len;
+      }
+      assert.equal(colorType, 6, "Logo PNG must be RGBA (colorType=6)");
+      const raw = zlib.inflateSync(Buffer.concat(idatParts));
+      let transparentCount = 0;
+      let opaqueCount = 0;
+      for (let y = 0; y < height; y++) {
+        const rowOff = y * (1 + width * 4);
+        assert.equal(raw[rowOff], 0, "Expected filter type 0");
+        for (let x = 0; x < width; x++) {
+          const a = raw[rowOff + 1 + x * 4 + 3];
+          if (a === 0) transparentCount++;
+          else if (a >= 64) opaqueCount++;
+        }
+      }
+      return { width, height, transparentCount, opaqueCount };
+    };
+
+    const logoEvaRes = await fetch(`${cluster.serverBUrl}/Items/ser-b-01/Images/Logo`, { headers: authB });
+    assert.equal(logoEvaRes.status, 200);
+    assert.equal(logoEvaRes.headers.get("content-type"), "image/png");
+    const evaStats = parsePngAlphaStats(Buffer.from(await logoEvaRes.arrayBuffer()));
+    assert.ok(evaStats.transparentCount > 1000 && evaStats.opaqueCount > 100, `Unexpected EVA logo alpha stats: ${JSON.stringify(evaStats)}`);
+
+    const logoBrRes = await fetch(`${cluster.serverAUrl}/Items/mov-a-4k-01/Images/Logo`, { headers: authA });
+    assert.equal(logoBrRes.status, 200);
+    assert.equal(logoBrRes.headers.get("content-type"), "image/png");
+    const brStats = parsePngAlphaStats(Buffer.from(await logoBrRes.arrayBuffer()));
+    assert.ok(brStats.transparentCount > 1000 && brStats.opaqueCount > 100, `Unexpected Blade Runner logo alpha stats: ${JSON.stringify(brStats)}`);
+
+    const serDetailB = await fetch(`${cluster.serverBUrl}/Users/${MOCK_USER.userId}/Items/ser-b-01`, { headers: authB }).then((r) => r.json());
+    assert.equal(serDetailB.ImageTags?.Logo, "tag-logo-eva");
+    const epDetailB = await fetch(`${cluster.serverBUrl}/Users/${MOCK_USER.userId}/Items/ep-b-01`, { headers: authB }).then((r) => r.json());
+    assert.equal(epDetailB.ParentLogoItemId, "ser-b-01");
+    assert.equal(epDetailB.ParentLogoImageTag, "tag-logo-eva");
+
+    const noLogoRes1 = await fetch(`${cluster.serverAUrl}/Items/mov-a-dv-03/Images/Logo`, { headers: authA });
+    assert.equal(noLogoRes1.status, 404);
+    const noLogoRes2 = await fetch(`${cluster.serverAUrl}/Items/mov-a-1080p-04/Images/Logo`, { headers: authA });
+    assert.equal(noLogoRes2.status, 404);
 
     // 5. Latest (top-level Array), Resume, NextUp
     const latestA = await fetch(`${cluster.serverAUrl}/Users/${MOCK_USER.userId}/Items/Latest`, { headers: authA }).then((r) => r.json());

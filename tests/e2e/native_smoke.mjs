@@ -963,16 +963,17 @@ async function main() {
       return s.activePingMs === 1411 ? s : null;
     }, "1411ms ping override");
 
-    // 01: Dark Home + Default Persistent 240px Sidebar (_2) + 18 libraries + 1411ms topbar
+    // 01: Dark Home + Default Unobstructed 60px Slim Rail (hover) + 18 libraries + 1411ms topbar
     assert.equal(homeState.theme, "dark");
-    assert.equal(homeState.sidebarMode, "pinned");
+    assert.equal(homeState.sidebarMode, "hover");
+    assert.equal(homeState.sidebarDrawerOpen, false);
     assert.equal(homeState.topbarCollapsed, false);
     assert.equal(homeState.activePingMs, 1411);
     screenshots["01"] = await captureMainWindow(
       testBaseUrl,
       ps1Path,
       child.pid,
-      "01_dark_home_pinned_240px_18libs.png",
+      "01_dark_home_collapsed_rail_18libs.png",
       homeState
     );
 
@@ -990,24 +991,7 @@ async function main() {
     await postTestAction(testBaseUrl, "scroll_to", { offsetY: 0 });
     await new Promise((r) => setTimeout(r, 150));
 
-    // 01c: Explicit Hover & Collapsed Rail (60px unclipped ring & glow) zero-reflow regressions
-    await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "hover" });
-    const hoverRailState = await waitUntil(async () => {
-      const s = await getTestState(testBaseUrl);
-      return s.sidebarMode === "hover" ? s : null;
-    }, "hover sidebar rail");
-    assert.deepEqual(
-      hoverRailState.hwndRects.main,
-      homeState.hwndRects.main,
-      "Main window geometry must not change on sidebar mode hover"
-    );
-    screenshots["01c"] = await captureMainWindow(
-      testBaseUrl,
-      ps1Path,
-      child.pid,
-      "01c_dark_home_collapsed_rail_18libs.png",
-      hoverRailState
-    );
+    // 01c: Locked Collapsed Rail (60px unclipped ring & glow) zero-reflow regression
     await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "collapsed" });
     const lockedRailState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
@@ -1018,14 +1002,27 @@ async function main() {
       homeState.hwndRects.main,
       "Main window geometry must not change on sidebar mode collapsed"
     );
+    screenshots["01c"] = await captureMainWindow(
+      testBaseUrl,
+      ps1Path,
+      child.pid,
+      "01c_dark_home_collapsed_rail_18libs.png",
+      lockedRailState
+    );
+    await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "hover" });
+    await waitUntil(async () => {
+      const s = await getTestState(testBaseUrl);
+      return s.sidebarMode === "hover" ? s : null;
+    }, "restore hover sidebar rail");
 
-    // 02: Light Home (1411ms + [ 中 | EN ] + pill theme toggle + window capsule)
+    // 02: Light Home (Apple silver-white scrim + topbar scrim + Light Logo contrast + dark ink)
     await postTestAction(testBaseUrl, "set_theme", { theme: "light" });
     const lightState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
       return s.theme === "light" ? s : null;
     }, "light theme");
     assert.equal(lightState.activePingMs, 1411);
+    await new Promise((r) => setTimeout(r, 250));
     screenshots["02"] = await captureMainWindow(
       testBaseUrl,
       ps1Path,
@@ -1049,20 +1046,21 @@ async function main() {
       topbarCollapsedState
     );
 
-    // 04: Sidebar Overlay Pinned + 18 libraries expanded + Zero Grid Reflow
+    // 04: Non-Reflowing 240px Sidebar Overlay Drawer + 18 libraries expanded + Zero Grid Reflow
     await postTestAction(testBaseUrl, "set_topbar_collapsed", { collapsed: false });
-    await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "pinned" });
+    await postTestAction(testBaseUrl, "set_sidebar_drawer", { open: true });
     await postTestAction(testBaseUrl, "set_libraries_open", { open: true });
     const overlayState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
-      return !s.topbarCollapsed && s.sidebarMode === "pinned" ? s : null;
-    }, "pinned sidebar overlay");
+      return !s.topbarCollapsed && s.sidebarDrawerOpen === true ? s : null;
+    }, "expanded 240px sidebar overlay drawer");
     assert.deepEqual(
       overlayState.hwndRects.main,
       homeState.hwndRects.main,
       "Main window geometry must not change on sidebar overlay expand"
     );
     assert.equal(overlayState.activeServerId, "smoke-srv-b");
+    await new Promise((r) => setTimeout(r, 350));
     screenshots["04"] = await captureMainWindow(
       testBaseUrl,
       ps1Path,
@@ -1091,14 +1089,17 @@ async function main() {
       switchedHomeState
     );
 
-    // Switch back to smoke-srv-b cleanly before EN/ZH & Detail checks
+    // Switch back to smoke-srv-b and close overlay drawer cleanly before EN/ZH & Detail checks
     await postTestAction(testBaseUrl, "select_server", { serverId: "smoke-srv-b" });
+    await postTestAction(testBaseUrl, "set_libraries_open", { open: false });
+    await postTestAction(testBaseUrl, "set_sidebar_drawer", { open: false });
     await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
-      return s.activeServerId === "smoke-srv-b" && s.homeLoaded ? s : null;
-    }, "switch back to smoke-srv-b", 15_000);
+      return s.activeServerId === "smoke-srv-b" && s.homeLoaded && !s.sidebarDrawerOpen ? s : null;
+    }, "switch back to smoke-srv-b with drawer closed", 15_000);
+    await new Promise((r) => setTimeout(r, 300));
 
-    // 05: Home Pure EN
+    // 05: Home Pure EN (frameless Topbar EN nav + 60px rail)
     await postTestAction(testBaseUrl, "set_lang", { lang: "en" });
     const enState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
@@ -1112,13 +1113,12 @@ async function main() {
       enState
     );
 
-    // 06: Home Pure ZH (collapse overlay back to clean rail)
+    // 06: Home Pure ZH (60px rail)
     await postTestAction(testBaseUrl, "set_lang", { lang: "zh" });
-    await postTestAction(testBaseUrl, "set_libraries_open", { open: false });
     await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "hover" });
     const zhState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
-      return s.lang === "zh" && s.sidebarMode === "hover" ? s : null;
+      return s.lang === "zh" && s.sidebarMode === "hover" && !s.sidebarDrawerOpen ? s : null;
     }, "pure ZH lang");
     screenshots["06"] = await captureMainWindow(
       testBaseUrl,
@@ -1174,14 +1174,14 @@ async function main() {
     );
     await postTestAction(testBaseUrl, "open_settings", { open: false });
 
-    // 06e: _4 Full-Page Player Settings (persistent sidebar shell)
-    await postTestAction(testBaseUrl, "set_sidebar_mode", { mode: "pinned" });
+    // 06e: _4 Full-Page Player Settings (non-reflowing overlay drawer open for check, then restored to hover rail)
+    await postTestAction(testBaseUrl, "set_sidebar_drawer", { open: true });
     await postTestAction(testBaseUrl, "navigate_settings", { tab: "playback" });
     const settingsPageState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
       return s.route === "settings" && s.settingsOpen === true ? s : null;
     }, "settings full page (_4)");
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 350));
     screenshots["06e"] = await captureMainWindow(
       testBaseUrl,
       ps1Path,
@@ -1189,6 +1189,12 @@ async function main() {
       "06e_settings_page_4.png",
       settingsPageState
     );
+    await postTestAction(testBaseUrl, "set_sidebar_drawer", { open: false });
+    await waitUntil(async () => {
+      const s = await getTestState(testBaseUrl);
+      return !s.sidebarDrawerOpen ? s : null;
+    }, "close sidebar drawer after settings page");
+    await new Promise((r) => setTimeout(r, 250));
 
     // 06f: _5 Search & Filter Matrix (verify filtered query + full matrix grid)
     await postTestAction(testBaseUrl, "navigate_search", {
@@ -1256,7 +1262,21 @@ async function main() {
     });
     await new Promise((r) => setTimeout(r, 350));
 
-    // 07: Detail View with Frosted Playback Options Card, Thin Chevrons, Action Pills & Episode Strip
+    // 06i: Command Search Palette (Ctrl+K / Topbar search circle)
+    await postTestAction(testBaseUrl, "open_command_palette", { open: true });
+    await new Promise((r) => setTimeout(r, 250));
+    const cmdSearchState = await getTestState(testBaseUrl);
+    screenshots["06i"] = await captureMainWindow(
+      testBaseUrl,
+      ps1Path,
+      child.pid,
+      "06i_command_search_ctrl_k.png",
+      cmdSearchState
+    );
+    await postTestAction(testBaseUrl, "open_command_palette", { open: false });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // 07: Detail View Dark Mode (y=0 Hero + Emby Logo + Glass Play + 2 Glass Circles + Underline Seasons + 16:9 Strip + Collapsed Preplay Capsule)
     await postTestAction(testBaseUrl, "navigate_detail", { itemId: "ep-b-01", serverId: "smoke-srv-b" });
     const detailState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
@@ -1285,12 +1305,13 @@ async function main() {
     await postTestAction(testBaseUrl, "scroll_to", { offsetY: 0 });
     await new Promise((r) => setTimeout(r, 200));
 
-    // 07b: Detail View in Light Mode (verifies dark-hero glass track panel + light body dissolve + light topbar)
+    // 07b: Detail View in Apple Silver-White Light Mode (Logo contrast + silver-white scrim + dark ink + underline tabs)
     await postTestAction(testBaseUrl, "set_theme", { theme: "light" });
     const detailLightState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
       return s.theme === "light" ? s : null;
     }, "detail view light theme");
+    await new Promise((r) => setTimeout(r, 250));
     screenshots["07b"] = await captureMainWindow(
       testBaseUrl,
       ps1Path,
@@ -1298,11 +1319,62 @@ async function main() {
       "07b_detail_light.png",
       detailLightState
     );
+
+    // 07d: Detail View Dark Mode with Expanded Pre-Play Glass Overlay (via set_preplay_expanded)
     await postTestAction(testBaseUrl, "set_theme", { theme: "dark" });
     await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
       return s.theme === "dark" ? s : null;
-    }, "restore dark theme before theater");
+    }, "restore dark theme for preplay expanded");
+    await postTestAction(testBaseUrl, "set_preplay_expanded", { open: true });
+    await new Promise((r) => setTimeout(r, 300));
+    const detailPreplayState = await getTestState(testBaseUrl);
+    screenshots["07d"] = await captureMainWindow(
+      testBaseUrl,
+      ps1Path,
+      child.pid,
+      "07d_detail_preplay_expanded.png",
+      detailPreplayState
+    );
+    await postTestAction(testBaseUrl, "set_preplay_expanded", { open: false });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // 07e: Detail View Pure EN + Light Mode + Graceful Large-Title Fallback (mov-a-dv-03 has no Emby Logo)
+    await postTestAction(testBaseUrl, "set_theme", { theme: "light" });
+    await postTestAction(testBaseUrl, "set_lang", { lang: "en" });
+    await postTestAction(testBaseUrl, "navigate_detail", { itemId: "mov-a-dv-03", serverId: "smoke-srv-a" });
+    const detailFallbackState = await waitUntil(async () => {
+      const s = await getTestState(testBaseUrl);
+      return s.detailLoaded && s.detailItemId === "mov-a-dv-03" && s.lang === "en" && s.theme === "light"
+        ? s
+        : null;
+    }, "detail view loaded for mov-a-dv-03 (EN + Light + fallback title)");
+    await new Promise((r) => setTimeout(r, 500));
+    screenshots["07e"] = await captureMainWindow(
+      testBaseUrl,
+      ps1Path,
+      child.pid,
+      "07e_detail_light_en_fallback.png",
+      detailFallbackState
+    );
+
+    // Restore Dark + ZH + smoke-srv-b detail (ep-b-01) so episodes/seasons are populated for Theater drawer
+    await postTestAction(testBaseUrl, "set_lang", { lang: "zh" });
+    await postTestAction(testBaseUrl, "set_theme", { theme: "dark" });
+    await postTestAction(testBaseUrl, "select_server", { serverId: "smoke-srv-b" });
+    await postTestAction(testBaseUrl, "navigate_detail", { itemId: "ep-b-01", serverId: "smoke-srv-b" });
+    await waitUntil(async () => {
+      const s = await getTestState(testBaseUrl);
+      return (
+        s.theme === "dark" &&
+        s.lang === "zh" &&
+        s.activeServerId === "smoke-srv-b" &&
+        s.detailLoaded &&
+        s.detailItemId === "ep-b-01"
+      )
+        ? s
+        : null;
+    }, "restore dark + zh + smoke-srv-b ep-b-01 before theater", 15_000);
 
     // 08: Live MPV D3D11 + Always-on Telemetry HUD + Dual Sub + Danmaku (loopFile=true so short fixture never hits EOF)
     await postTestAction(testBaseUrl, "toggle_danmaku", { enabled: true });
@@ -1310,23 +1382,25 @@ async function main() {
 
     const mpvState = await waitUntil(async () => {
       const s = await getTestState(testBaseUrl);
+      if (!s.mpvRunning || !s.mpvState || !(s.mpvState.duration > 5)) {
+        return null;
+      }
+      if (s.mpvBackend === "libmpv-opengl") {
+        if ((s.mpvState.videoWidth || 0) > 100 && (s.mpvState.videoHeight || 0) > 100) {
+          return s;
+        }
+        return null;
+      }
       const childMpvs = listProcessIds("mpv.exe").filter((pid) => !baselineMpvPids.has(pid));
       const vr = s.hwndRects?.video;
       const or = s.hwndRects?.overlay;
       const vw = Array.isArray(vr) ? (vr[2] || 0) : (vr?.w || 0);
       const ow = Array.isArray(or) ? (or[2] || 0) : (or?.w || 0);
-      if (
-        s.mpvRunning &&
-        childMpvs.length > 0 &&
-        s.mpvState &&
-        s.mpvState.duration > 5 &&
-        vw > 100 &&
-        ow > 100
-      ) {
+      if (childMpvs.length > 0 && vw > 100 && ow > 100) {
         return s;
       }
       return null;
-    }, "live embedded mpv.exe D3D11 playback", 25_000, 200);
+    }, "live embedded mpv playback (libmpv-opengl or external-mpv)", 25_000, 200);
 
     // Ensure secondary subtitle is active on live MPV and seek to t=1.5s for clear dual-sub + danmaku frame
     if (mpvState.mpvState.secondarySid == null) {
@@ -1415,16 +1489,21 @@ async function main() {
       assert.ok(!combinedLogs.includes(secret), `Secret leaked in exe stdout/stderr!`);
     }
 
-    // Strict opaque-alpha gate across all 22 captured screenshots (0 transparent pixels allowed)
+    // Strict opaque-alpha gate across all captured screenshots (0 transparent pixels allowed)
+    const expectedScreenshotCount = 25;
     assert.equal(
       Object.keys(screenshots).length,
-      22,
-      `Expected 22 screenshots, got ${Object.keys(screenshots).length}`
+      expectedScreenshotCount,
+      `Expected ${expectedScreenshotCount} screenshots, got ${Object.keys(screenshots).length}`
     );
     const alphaAudit = runPngAlphaAudit(
       Object.values(screenshots).map((entry) => entry.outPath)
     );
-    assert.equal(alphaAudit.length, 22, `Expected 22 alpha audit entries, got ${alphaAudit.length}`);
+    assert.equal(
+      alphaAudit.length,
+      expectedScreenshotCount,
+      `Expected ${expectedScreenshotCount} alpha audit entries, got ${alphaAudit.length}`
+    );
     for (const entry of alphaAudit) {
       assert.equal(
         entry.badAlphaCount,

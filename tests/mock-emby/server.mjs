@@ -168,8 +168,9 @@ function createServerADataset(minLibs = 0) {
       ],
       RunTimeTicks: 12 * TICKS_PER_SEC,
       PrimaryImageAspectRatio: 2 / 3,
-      ImageTags: { Primary: "tag-mov-a-01" },
+      ImageTags: { Primary: "tag-mov-a-01", Logo: "tag-logo-bladerunner" },
       BackdropImageTags: ["tag-bd-mov-a-01"],
+      _logoFile: "logo_bladerunner.png",
       UserData: {
         PlaybackPositionTicks: 2 * TICKS_PER_SEC,
         PlayCount: 0,
@@ -897,7 +898,7 @@ function createServerBDataset() {
       People: evaPeople,
       RunTimeTicks: 12 * TICKS_PER_SEC,
       PrimaryImageAspectRatio: 2 / 3,
-      ImageTags: { Primary: "tag-ser-b-01" },
+      ImageTags: { Primary: "tag-ser-b-01", Logo: "tag-logo-eva" },
       BackdropImageTags: ["tag-bd-ser-b-01"],
       UserData: {
         IsFavorite: true,
@@ -906,6 +907,7 @@ function createServerBDataset() {
       },
       _posterFile: "poster_anime.png",
       _backdropFile: "backdrop_anime.png",
+      _logoFile: "logo_eva.png",
       _dateCreated: "2026-12-25T10:00:00Z",
     },
     {
@@ -969,6 +971,8 @@ function createServerBDataset() {
       RunTimeTicks: 12 * TICKS_PER_SEC,
       PrimaryImageAspectRatio: 16 / 9,
       ImageTags: { Primary: "tag-ep-b-01" },
+      ParentLogoItemId: "ser-b-01",
+      ParentLogoImageTag: "tag-logo-eva",
       ParentBackdropItemId: "ser-b-01",
       ParentBackdropImageTags: ["tag-bd-ser-b-01"],
       SeriesPrimaryImageTag: "tag-ser-b-01",
@@ -1136,6 +1140,8 @@ function createServerBDataset() {
       RunTimeTicks: 12 * TICKS_PER_SEC,
       PrimaryImageAspectRatio: 16 / 9,
       ImageTags: { Primary: "tag-ep-b-02" },
+      ParentLogoItemId: "ser-b-01",
+      ParentLogoImageTag: "tag-logo-eva",
       ParentBackdropItemId: "ser-b-01",
       ParentBackdropImageTags: ["tag-bd-ser-b-01"],
       SeriesPrimaryImageTag: "tag-ser-b-01",
@@ -1344,6 +1350,8 @@ function createServerBDataset() {
       RunTimeTicks: 12 * TICKS_PER_SEC,
       PrimaryImageAspectRatio: 16 / 9,
       ImageTags: { Primary: "tag-ep-b-03" },
+      ParentLogoItemId: "ser-b-01",
+      ParentLogoImageTag: "tag-logo-eva",
       ParentBackdropItemId: "ser-b-01",
       ParentBackdropImageTags: ["tag-bd-ser-b-01"],
       SeriesPrimaryImageTag: "tag-ser-b-01",
@@ -2292,6 +2300,19 @@ function createEmbyServerHandler(dataset, getCdnBaseUrl, stats, cdnStats) {
       const view = dataset.views.find((v) => v.Id === itemId);
       const person = dataset.people[itemId];
       const item = dataset.items.find((i) => i.Id === itemId);
+
+      if (imgType === "logo") {
+        if (item && item._logoFile) {
+          const buf = fs.readFileSync(path.join(FIXTURES_DIR, item._logoFile));
+          res.writeHead(200, {
+            "Content-Type": "image/png",
+            "Content-Length": buf.length,
+            "Cache-Control": "public, max-age=3600",
+          });
+          return res.end(buf);
+        }
+        return sendJson(res, 404, { error: "Logo not found" });
+      }
 
       let imgFile = "poster_movie.png";
       if (view) imgFile = view._imageFile;
@@ -3411,6 +3432,8 @@ const REQUIRED_FIXTURE_FILES = [
   "backdrop_tv.png",
   "person_director.png",
   "person_va.png",
+  "logo_eva.png",
+  "logo_bladerunner.png",
 ];
 
 function ensureFixturesFast() {

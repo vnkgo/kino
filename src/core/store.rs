@@ -646,7 +646,7 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 fn default_sidebar_mode() -> String {
-    "pinned".to_string()
+    "hover".to_string()
 }
 
 impl Default for NativeUiPrefs {
@@ -673,9 +673,9 @@ impl NativeUiPrefs {
             "dark".to_string()
         };
         self.sidebar_mode = match self.sidebar_mode.to_ascii_lowercase().as_str() {
-            "hover" => "hover".to_string(),
+            "pinned" => "pinned".to_string(),
             "collapsed" => "collapsed".to_string(),
-            _ => "pinned".to_string(),
+            _ => "hover".to_string(),
         };
         self
     }
@@ -892,6 +892,21 @@ mod tests {
 
         let loaded = store.load_native_ui_prefs();
         assert_eq!(loaded, prefs);
+
+        // Fresh/omitted sidebarMode defaults to "hover" for unobstructed hero/topbar launch
+        let default_prefs = NativeUiPrefs::default();
+        assert_eq!(default_prefs.sidebar_mode, "hover");
+        let omitted_json = r#"{"uiLang":"en","theme":"light"}"#;
+        let parsed_omitted: NativeUiPrefs = serde_json::from_str(omitted_json).unwrap();
+        assert_eq!(parsed_omitted.normalized().sidebar_mode, "hover");
+        for valid in ["hover", "pinned", "collapsed"] {
+            let p = NativeUiPrefs {
+                sidebar_mode: valid.into(),
+                ..Default::default()
+            }
+            .normalized();
+            assert_eq!(p.sidebar_mode, valid);
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

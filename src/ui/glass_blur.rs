@@ -8,7 +8,8 @@ use egui::epaint::{CornerRadius, Mesh, PaintCallback, Shape, Stroke, Vertex};
 use egui::{pos2, Color32, Pos2, Rect, Ui};
 use std::sync::{Arc, Mutex};
 
-pub const DEFAULT_GLASS_SATURATION: f32 = 1.25;
+pub const DEFAULT_GLASS_SATURATION: f32 = 1.30;
+pub const DEFAULT_GLASS_NOISE: f32 = 0.015;
 
 const FULLSCREEN_QUAD_VERTS: [f32; 8] = [
     -1.0, -1.0, //
@@ -90,6 +91,7 @@ uniform vec4 u_rect_px;
 uniform float u_radius_px;
 uniform float u_rim_px;
 uniform float u_saturation;
+uniform float u_noise_strength;
 uniform vec4 u_tint;
 uniform vec4 u_specular_rim;
 
@@ -109,10 +111,20 @@ void main() {
     float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     float cov = 1.0 - smoothstep(-0.75, 0.75, dist);
 
+    if (cov > 0.0 && u_noise_strength > 0.0) {
+        float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        rgb = clamp(rgb + vec3((ign - 0.5) * u_noise_strength), 0.0, 1.0);
+    }
+
     float inner_band = (1.0 - smoothstep(0.0, max(u_rim_px, 0.75), abs(dist + 0.5 * u_rim_px)))
                      * step(dist, 0.25);
+    float perimeter_band = smoothstep(-2.0, 0.0, dist) * step(dist, 0.25);
     float top_fade = smoothstep(center.y + half_size.y - max(r + 6.0, 12.0), u_rect_px.w, gl_FragCoord.y);
-    float rim_alpha = inner_band * top_fade * u_specular_rim.a;
+    float rim_alpha = clamp(
+        inner_band * top_fade * u_specular_rim.a + perimeter_band * (0.22 * u_specular_rim.a),
+        0.0,
+        1.0
+    );
     rgb = mix(rgb, u_specular_rim.rgb, rim_alpha);
 
     frag_color = vec4(rgb * cov, cov);
@@ -233,6 +245,7 @@ struct CompositeProgramUniforms {
     u_radius_px: Option<glow::UniformLocation>,
     u_rim_px: Option<glow::UniformLocation>,
     u_saturation: Option<glow::UniformLocation>,
+    u_noise_strength: Option<glow::UniformLocation>,
     u_tint: Option<glow::UniformLocation>,
     u_specular_rim: Option<glow::UniformLocation>,
 }
@@ -242,10 +255,10 @@ struct GlassBlurResources {
     composite: CompositeProgramUniforms,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    fbo_src: glow::Framebuffer,
+    fbo_src: Option<glow::Framebuffer>,
+    tex_src: Option<glow::Texture>,
     fbo_a: glow::Framebuffer,
     fbo_b: glow::Framebuffer,
-    tex_src: glow::Texture,
     tex_a: glow::Texture,
     tex_b: glow::Texture,
     src_tex_w: i32,
@@ -257,6 +270,13 @@ struct GlassBlurResources {
 static GLASS_BLUR_RES: Mutex<Option<GlassBlurResources>> = Mutex::new(None);
 static GL_INIT_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Cached framebuffer capture path so we never pay a synchronous `glGetError()` pipeline stall
+/// after the first frame:
+/// - `0`: unprobed
+/// - `1`: direct hardware LINEAR downsample blit (`intermediate_fbo -> fbo_a` at 1/4 scale)
+/// - `2`: 1:1 NEAREST resolve blit into lazy `fbo_src` + Pass-0 downsample shader (MSAA safe)
+/// - `3`: `glCopyTexSubImage2D` into lazy `tex_src` + Pass-0 downsample shader
+static BLIT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 unsafe fn compile_gl_shader(
     gl: &glow::Context,
@@ -347,13 +367,7 @@ unsafe fn attach_texture_to_fbo(
 }
 
 impl GlassBlurResources {
-    unsafe fn init(
-        gl: &glow::Context,
-        init_src_w: i32,
-        init_src_h: i32,
-        init_w: i32,
-        init_h: i32,
-    ) -> Result<Self, String> {
+    unsafe fn init(gl: &glow::Context, init_w: i32, init_h: i32) -> Result<Self, String> {
         let sv = ShaderVersion::get(gl);
         let precision = if sv.is_embedded() {
             "precision highp float;\n"
@@ -413,16 +427,10 @@ impl GlassBlurResources {
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
-        let src_tex_w = init_src_w.max(64);
-        let src_tex_h = init_src_h.max(64);
         let tex_w = init_w.max(64);
         let tex_h = init_h.max(64);
-        let tex_src = create_rgba8_texture(gl, src_tex_w, src_tex_h)?;
         let tex_a = create_rgba8_texture(gl, tex_w, tex_h)?;
         let tex_b = create_rgba8_texture(gl, tex_w, tex_h)?;
-        let fbo_src = gl
-            .create_framebuffer()
-            .map_err(|e| format!("create_framebuffer src: {e}"))?;
         let fbo_a = gl
             .create_framebuffer()
             .map_err(|e| format!("create_framebuffer a: {e}"))?;
@@ -430,7 +438,6 @@ impl GlassBlurResources {
             .create_framebuffer()
             .map_err(|e| format!("create_framebuffer b: {e}"))?;
 
-        attach_texture_to_fbo(gl, fbo_src, tex_src)?;
         attach_texture_to_fbo(gl, fbo_a, tex_a)?;
         attach_texture_to_fbo(gl, fbo_b, tex_b)?;
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -455,6 +462,7 @@ impl GlassBlurResources {
             u_radius_px: gl.get_uniform_location(comp_prog, "u_radius_px"),
             u_rim_px: gl.get_uniform_location(comp_prog, "u_rim_px"),
             u_saturation: gl.get_uniform_location(comp_prog, "u_saturation"),
+            u_noise_strength: gl.get_uniform_location(comp_prog, "u_noise_strength"),
             u_tint: gl.get_uniform_location(comp_prog, "u_tint"),
             u_specular_rim: gl.get_uniform_location(comp_prog, "u_specular_rim"),
             program: comp_prog,
@@ -465,26 +473,50 @@ impl GlassBlurResources {
             composite,
             vao,
             vbo,
-            fbo_src,
+            fbo_src: None,
+            tex_src: None,
             fbo_a,
             fbo_b,
-            tex_src,
             tex_a,
             tex_b,
-            src_tex_w,
-            src_tex_h,
+            src_tex_w: 0,
+            src_tex_h: 0,
             tex_w,
             tex_h,
         })
     }
 
-    unsafe fn ensure_src_capacity(&mut self, gl: &glow::Context, req_w: i32, req_h: i32) {
+    unsafe fn ensure_src_capacity(
+        &mut self,
+        gl: &glow::Context,
+        req_w: i32,
+        req_h: i32,
+    ) -> Option<(glow::Framebuffer, glow::Texture)> {
+        if self.fbo_src.is_none() || self.tex_src.is_none() {
+            let w = req_w.max(64);
+            let h = req_h.max(64);
+            let tex = create_rgba8_texture(gl, w, h).ok()?;
+            let fbo = gl.create_framebuffer().ok()?;
+            if attach_texture_to_fbo(gl, fbo, tex).is_err() {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                return None;
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.fbo_src = Some(fbo);
+            self.tex_src = Some(tex);
+            self.src_tex_w = w;
+            self.src_tex_h = h;
+            return Some((fbo, tex));
+        }
+        let fbo = self.fbo_src?;
+        let tex = self.tex_src?;
         if req_w <= self.src_tex_w && req_h <= self.src_tex_h {
-            return;
+            return Some((fbo, tex));
         }
         let next_w = req_w.max(self.src_tex_w);
         let next_h = req_h.max(self.src_tex_h);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_src));
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
@@ -497,10 +529,11 @@ impl GlassBlurResources {
             glow::PixelUnpackData::Slice(None),
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
-        let _ = attach_texture_to_fbo(gl, self.fbo_src, self.tex_src);
+        let _ = attach_texture_to_fbo(gl, fbo, tex);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         self.src_tex_w = next_w;
         self.src_tex_h = next_h;
+        Some((fbo, tex))
     }
 
     unsafe fn ensure_capacity(&mut self, gl: &glow::Context, req_w: i32, req_h: i32) {
@@ -531,10 +564,14 @@ impl GlassBlurResources {
     }
 
     unsafe fn destroy(self, gl: &glow::Context) {
-        gl.delete_framebuffer(self.fbo_src);
+        if let Some(fbo) = self.fbo_src {
+            gl.delete_framebuffer(fbo);
+        }
+        if let Some(tex) = self.tex_src {
+            gl.delete_texture(tex);
+        }
         gl.delete_framebuffer(self.fbo_a);
         gl.delete_framebuffer(self.fbo_b);
-        gl.delete_texture(self.tex_src);
         gl.delete_texture(self.tex_a);
         gl.delete_texture(self.tex_b);
         gl.delete_buffer(self.vbo);
@@ -598,17 +635,8 @@ fn execute_blur_callback(
     };
 
     unsafe {
-        // Drain any stale GL errors before init/capture.
-        while gl.get_error() != glow::NO_ERROR {}
-
         if guard.is_none() {
-            match GlassBlurResources::init(
-                gl,
-                region.src_w,
-                region.src_h,
-                region.used_w,
-                region.used_h,
-            ) {
+            match GlassBlurResources::init(gl, region.used_w, region.used_h) {
                 Ok(res) => *guard = Some(res),
                 Err(_) => {
                     GL_INIT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -621,13 +649,12 @@ fn execute_blur_callback(
             return;
         };
 
-        res.ensure_src_capacity(gl, region.src_w, region.src_h);
         res.ensure_capacity(gl, region.used_w, region.used_h);
-        let src_bounds =
-            clamp_uv_bounds(region.src_w, region.src_h, res.src_tex_w, res.src_tex_h);
         let bounds = clamp_uv_bounds(region.used_w, region.used_h, res.tex_w, res.tex_h);
 
         // Offscreen passes: disable scissor, blend, depth, cull; ensure full RGBA writes.
+        // Zero `glGet*` queries — `egui_glow::Painter::paint_primitives` calls `prepare_painting`
+        // immediately after every `PaintCallback` returns, and we explicitly restore `intermediate_fbo`.
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::BLEND);
         gl.disable(glow::DEPTH_TEST);
@@ -635,72 +662,127 @@ fn execute_blur_callback(
         gl.color_mask(true, true, true, true);
         gl.active_texture(glow::TEXTURE0);
 
-        // 1. Copy the clamped framebuffer region 1:1 into fbo_src (legal for MSAA resolve on all drivers).
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, painter.intermediate_fbo());
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(res.fbo_src));
-        gl.blit_framebuffer(
-            region.src_x0,
-            region.src_y0,
-            region.src_x0 + region.src_w,
-            region.src_y0 + region.src_h,
-            0,
-            0,
-            region.src_w,
-            region.src_h,
-            glow::COLOR_BUFFER_BIT,
-            glow::NEAREST,
-        );
-        if gl.get_error() != glow::NO_ERROR {
-            while gl.get_error() != glow::NO_ERROR {}
-            gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
-            gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_src));
-            gl.copy_tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
+        let blur_scale = (blur_px / 24.0).clamp(0.5, 1.6);
+        let mut mode = BLIT_MODE.load(std::sync::atomic::Ordering::Relaxed);
+
+        // 1. Capture & downsample source region into `fbo_a` (1/4 scale).
+        // Mode 1 (default non-MSAA): single hardware LINEAR downsample blit -> skips full-res
+        // `fbo_src` VRAM allocation AND Pass-0 downsample shader with zero `glGetError` stalls.
+        let mut direct_downsampled = false;
+        if mode == 0 || mode == 1 {
+            if mode == 0 {
+                while gl.get_error() != glow::NO_ERROR {}
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, painter.intermediate_fbo());
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(res.fbo_a));
+            gl.blit_framebuffer(
                 region.src_x0,
                 region.src_y0,
-                region.src_w,
-                region.src_h,
+                region.src_x0 + region.src_w,
+                region.src_y0 + region.src_h,
+                0,
+                0,
+                region.used_w,
+                region.used_h,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
             );
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            if mode == 1 {
+                direct_downsampled = true;
+            } else if gl.get_error() == glow::NO_ERROR {
+                BLIT_MODE.store(1, std::sync::atomic::Ordering::Relaxed);
+                direct_downsampled = true;
+            } else {
+                while gl.get_error() != glow::NO_ERROR {}
+                mode = 0; // fall through to MSAA-safe 1:1 probe
+            }
         }
 
-        // 2. Pass 0: downsample + initial blur from 1:1 tex_src -> fbo_a at 1/4 scale (used_w x used_h).
         gl.bind_vertex_array(Some(res.vao));
         gl.use_program(Some(res.blur.program));
         gl.viewport(0, 0, region.used_w, region.used_h);
-
-        let blur_scale = (blur_px / 24.0).clamp(0.5, 1.6);
-
         if let Some(loc) = res.blur.u_tex.as_ref() {
             gl.uniform_1_i32(Some(loc), 0);
         }
-        if let Some(loc) = res.blur.u_used_uv.as_ref() {
-            gl.uniform_2_f32(Some(loc), src_bounds.used_uv[0], src_bounds.used_uv[1]);
-        }
-        if let Some(loc) = res.blur.u_texel_size.as_ref() {
-            gl.uniform_2_f32(
-                Some(loc),
-                1.0 / res.src_tex_w.max(1) as f32,
-                1.0 / res.src_tex_h.max(1) as f32,
-            );
-        }
-        if let Some(loc) = res.blur.u_uv_min.as_ref() {
-            gl.uniform_2_f32(Some(loc), src_bounds.uv_min[0], src_bounds.uv_min[1]);
-        }
-        if let Some(loc) = res.blur.u_uv_max.as_ref() {
-            gl.uniform_2_f32(Some(loc), src_bounds.uv_max[0], src_bounds.uv_max[1]);
-        }
-        if let Some(loc) = res.blur.u_offset.as_ref() {
-            gl.uniform_1_f32(Some(loc), 2.0 * blur_scale);
-        }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.fbo_a));
-        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_src));
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
-        // 3. Ping-pong Kawase blur passes at 1/4 scale (tex_a -> fbo_b -> fbo_a -> fbo_b).
+        if !direct_downsampled {
+            let Some((fbo_src, tex_src)) = res.ensure_src_capacity(gl, region.src_w, region.src_h)
+            else {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+                gl.bind_vertex_array(None);
+                return;
+            };
+            let src_bounds =
+                clamp_uv_bounds(region.src_w, region.src_h, res.src_tex_w, res.src_tex_h);
+
+            if mode == 0 || mode == 2 {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, painter.intermediate_fbo());
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo_src));
+                gl.blit_framebuffer(
+                    region.src_x0,
+                    region.src_y0,
+                    region.src_x0 + region.src_w,
+                    region.src_y0 + region.src_h,
+                    0,
+                    0,
+                    region.src_w,
+                    region.src_h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                if mode == 0 {
+                    if gl.get_error() == glow::NO_ERROR {
+                        BLIT_MODE.store(2, std::sync::atomic::Ordering::Relaxed);
+                        mode = 2;
+                    } else {
+                        while gl.get_error() != glow::NO_ERROR {}
+                        BLIT_MODE.store(3, std::sync::atomic::Ordering::Relaxed);
+                        mode = 3;
+                    }
+                }
+            }
+            if mode == 3 {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex_src));
+                gl.copy_tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    region.src_x0,
+                    region.src_y0,
+                    region.src_w,
+                    region.src_h,
+                );
+            }
+
+            // Pass 0: downsample 1:1 `tex_src` -> `fbo_a` at 1/4 scale.
+            if let Some(loc) = res.blur.u_used_uv.as_ref() {
+                gl.uniform_2_f32(Some(loc), src_bounds.used_uv[0], src_bounds.used_uv[1]);
+            }
+            if let Some(loc) = res.blur.u_texel_size.as_ref() {
+                gl.uniform_2_f32(
+                    Some(loc),
+                    1.0 / res.src_tex_w.max(1) as f32,
+                    1.0 / res.src_tex_h.max(1) as f32,
+                );
+            }
+            if let Some(loc) = res.blur.u_uv_min.as_ref() {
+                gl.uniform_2_f32(Some(loc), src_bounds.uv_min[0], src_bounds.uv_min[1]);
+            }
+            if let Some(loc) = res.blur.u_uv_max.as_ref() {
+                gl.uniform_2_f32(Some(loc), src_bounds.uv_max[0], src_bounds.uv_max[1]);
+            }
+            if let Some(loc) = res.blur.u_offset.as_ref() {
+                gl.uniform_1_f32(Some(loc), 2.0 * blur_scale);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.fbo_a));
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex_src));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        // 2. Two crisp 1/4-scale Kawase passes (`tex_a -> fbo_b -> fbo_a`), matching creamy
+        // ~24px Apple Liquid Glass while halving offscreen shader passes vs the legacy 4-pass chain.
         if let Some(loc) = res.blur.u_used_uv.as_ref() {
             gl.uniform_2_f32(Some(loc), bounds.used_uv[0], bounds.used_uv[1]);
         }
@@ -719,9 +801,8 @@ fn execute_blur_callback(
         }
 
         let passes = [
-            (res.tex_a, res.fbo_b, 0.75 * blur_scale),
-            (res.tex_b, res.fbo_a, 1.75 * blur_scale),
-            (res.tex_a, res.fbo_b, 3.00 * blur_scale),
+            (res.tex_a, res.fbo_b, 1.05 * blur_scale),
+            (res.tex_b, res.fbo_a, 2.45 * blur_scale),
         ];
 
         for (src_tex, dst_fbo, offset) in passes {
@@ -733,7 +814,7 @@ fn execute_blur_callback(
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
 
-        // 4. Restore egui's target FBO, viewport & scissor, and composite SDF frosted glass.
+        // 3. Composite SDF Liquid Glass onto egui's target framebuffer.
         gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
         gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
         gl.enable(glow::SCISSOR_TEST);
@@ -750,7 +831,7 @@ fn execute_blur_callback(
         );
 
         gl.use_program(Some(res.composite.program));
-        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_b));
+        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_a));
 
         if let Some(loc) = res.composite.u_tex.as_ref() {
             gl.uniform_1_i32(Some(loc), 0);
@@ -791,6 +872,9 @@ fn execute_blur_callback(
         if let Some(loc) = res.composite.u_saturation.as_ref() {
             gl.uniform_1_f32(Some(loc), saturation.clamp(0.5, 2.5));
         }
+        if let Some(loc) = res.composite.u_noise_strength.as_ref() {
+            gl.uniform_1_f32(Some(loc), DEFAULT_GLASS_NOISE);
+        }
         let tint_rgba = color_to_straight_rgba_f32(tint);
         if let Some(loc) = res.composite.u_tint.as_ref() {
             gl.uniform_4_f32(Some(loc), tint_rgba[0], tint_rgba[1], tint_rgba[2], tint_rgba[3]);
@@ -801,13 +885,9 @@ fn execute_blur_callback(
         }
 
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-        // Clean up temporary bindings.
+        gl.bind_texture(glow::TEXTURE_2D, None);
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.use_program(None);
-        gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
     }
 }
 
@@ -1090,6 +1170,7 @@ pub fn paint_cover_ambient_glow(
 
 /// Release pooled GL textures, FBOs, shaders, VBO and VAO on application shutdown.
 pub fn destroy_gl_resources(gl: Option<&glow::Context>) {
+    BLIT_MODE.store(0, std::sync::atomic::Ordering::Relaxed);
     let Ok(mut guard) = GLASS_BLUR_RES.lock() else {
         return;
     };
@@ -1355,5 +1436,31 @@ mod tests {
             }
         }
         assert_eq!(color_to_straight_rgba_f32(Color32::TRANSPARENT), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn liquid_glass_constants_and_composite_shader_invariants() {
+        assert!(
+            (1.25..=1.35).contains(&DEFAULT_GLASS_SATURATION),
+            "DEFAULT_GLASS_SATURATION must be within 1.25..=1.35, got {DEFAULT_GLASS_SATURATION}"
+        );
+        assert!(
+            (0.012..=0.018).contains(&DEFAULT_GLASS_NOISE),
+            "DEFAULT_GLASS_NOISE must be within 1.2%..=1.8%, got {DEFAULT_GLASS_NOISE}"
+        );
+        assert!(
+            COMPOSITE_FRAG_SRC.contains("u_noise_strength"),
+            "COMPOSITE_FRAG_SRC must declare and apply u_noise_strength"
+        );
+        assert!(
+            COMPOSITE_FRAG_SRC.contains("cov > 0.0"),
+            "COMPOSITE_FRAG_SRC must gate anti-banding noise on cov > 0.0"
+        );
+        assert!(
+            COMPOSITE_FRAG_SRC.contains("smoothstep(-2.0, 0.0, dist)")
+                && COMPOSITE_FRAG_SRC.contains("0.22 * u_specular_rim.a")
+                && COMPOSITE_FRAG_SRC.contains("top_fade * u_specular_rim.a"),
+            "COMPOSITE_FRAG_SRC must include both top specular rim and full-perimeter inner glass refraction"
+        );
     }
 }

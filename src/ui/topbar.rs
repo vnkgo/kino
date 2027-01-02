@@ -2,16 +2,16 @@ use crate::ui::glass_blur::{
     build_frosted_backdrop_shapes, paint_frosted_backdrop, paint_frosted_backdrop_ex,
     DEFAULT_GLASS_SATURATION,
 };
-use crate::ui::i18n::{tr, UiLang};
+use crate::ui::i18n::{common, tr, UiLang};
 use crate::ui::theme::{radii, ThemeMode, ThemeTokens};
 use crate::ui::widgets::{
-    ease_out_cubic, frosted_glass_frame, hairline_separator, paint_icon, segmented_lang_control,
-    theme_toggle_switch,
+    ease_out_cubic, frosted_glass_frame, hairline_separator, paint_centered_text, paint_icon,
+    segmented_lang_control, theme_toggle_switch,
 };
 use egui::epaint::{CornerRadius, Shadow, Shape, Stroke, StrokeKind};
 use egui::{
-    Align, Align2, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
-    Order, PointerButton, Rect, RichText, Sense, Ui, ViewportCommand, ViewportId, pos2, vec2,
+    Align, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Order,
+    PointerButton, Rect, RichText, Sense, Ui, ViewportCommand, ViewportId, pos2, vec2,
 };
 use egui_phosphor::regular;
 
@@ -25,11 +25,35 @@ const LANG_CONTROL_WIDTH: f32 = 72.0;
 const CIRCLE_BTN_SIZE: f32 = 32.0;
 const RIGHT_CLUSTER_GAP: f32 = 6.0;
 const LEFT_CLUSTER_GAP: f32 = 8.0;
+const COMPACT_TOPBAR_BREAKPOINT: f32 = 1080.0;
+const MAX_ROUTE_PILL_WIDTH: f32 = 135.0;
+const RIGHT_CLUSTER_WIDTH: f32 = WINDOW_CAPSULE_WIDTH
+    + RIGHT_CLUSTER_GAP
+    + THEME_TOGGLE_WIDTH
+    + RIGHT_CLUSTER_GAP
+    + LANG_CONTROL_WIDTH
+    + RIGHT_CLUSTER_GAP
+    + CIRCLE_BTN_SIZE
+    + RIGHT_CLUSTER_GAP
+    + CIRCLE_BTN_SIZE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TopbarNavTab {
+    #[default]
+    None,
+    Home,
+    Libraries,
+    Federated,
+    Favorites,
+    Unplayed,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TopbarState {
     pub can_go_back: bool,
     pub show_sidebar_toggle: bool,
+    pub active_nav: TopbarNavTab,
+    pub has_any_server: bool,
     pub active_server_name: Option<String>,
     pub active_server_host: Option<String>,
     pub active_ping_ms: Option<u32>,
@@ -53,6 +77,11 @@ pub struct TopbarState {
 pub enum TopbarAction {
     None,
     Back,
+    NavigateHome,
+    NavigateLibraries,
+    NavigateFederated,
+    NavigateFavorites,
+    NavigateUnplayed,
     ToggleSidebarDrawer,
     ToggleRoutePopover,
     ToggleUtilityPopover,
@@ -345,17 +374,27 @@ struct RoutePillLayout {
     width: f32,
 }
 
+fn server_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "E".to_string())
+}
+
 fn measure_route_pill(ui: &Ui, tokens: &ThemeTokens, srv_name: &str) -> RoutePillLayout {
     let mut name_job = egui::text::LayoutJob::simple_singleline(
         srv_name.to_string(),
         FontId::proportional(12.5),
         tokens.text,
     );
-    name_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(145.0);
+    // Left pad 12 + dot(8) + gap(8) + right pad 12 = 40px -> max text 95px so total <= 135px
+    name_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(MAX_ROUTE_PILL_WIDTH - 40.0);
     let name_galley = ui.painter().layout_job(name_job);
 
-    // Left pad 12 + dot(8) + gap(8) + name + right pad 12
-    let width = (12.0 + 8.0 + 8.0 + name_galley.size().x + 12.0).ceil();
+    let width = (12.0 + 8.0 + 8.0 + name_galley.size().x + 12.0)
+        .ceil()
+        .min(MAX_ROUTE_PILL_WIDTH);
 
     RoutePillLayout { name_galley, width }
 }
@@ -365,40 +404,46 @@ fn measure_route_pill(ui: &Ui, tokens: &ThemeTokens, srv_name: &str) -> RoutePil
 struct TopbarLayoutMetrics {
     left_w: f32,
     right_w: f32,
-    avail_center: f32,
-    search_w: f32,
-    search_x: f32,
-    show_kbd: bool,
+    nav_x: f32,
+    nav_max_w: f32,
+    nav_gap: f32,
+    compact_route_badge: bool,
 }
 
 fn compute_topbar_metrics(
     inner_rect: Rect,
+    canvas_width: f32,
     left_prefix_w: f32,
     route_w: f32,
 ) -> TopbarLayoutMetrics {
-    let right_w = WINDOW_CAPSULE_WIDTH
-        + RIGHT_CLUSTER_GAP
-        + THEME_TOGGLE_WIDTH
-        + RIGHT_CLUSTER_GAP
-        + LANG_CONTROL_WIDTH
-        + RIGHT_CLUSTER_GAP
-        + CIRCLE_BTN_SIZE;
-
-    let left_w = left_prefix_w + route_w;
-    let avail_center = (inner_rect.width() - left_w - right_w - 16.0).max(0.0);
-    let search_w = avail_center.min(440.0);
-    let min_x = inner_rect.min.x + left_w + 8.0;
-    let max_x = (inner_rect.max.x - right_w - 8.0 - search_w).max(min_x);
-    let search_x = (inner_rect.center().x - search_w * 0.5).clamp(min_x, max_x);
-    let show_kbd = search_w >= 175.0;
+    let compact_route_badge = canvas_width < COMPACT_TOPBAR_BREAKPOINT;
+    let effective_route_w = if route_w > 0.0 {
+        if compact_route_badge {
+            CIRCLE_BTN_SIZE
+        } else {
+            route_w
+        }
+    } else {
+        0.0
+    };
+    let left_w = left_prefix_w + effective_route_w;
+    let right_w = RIGHT_CLUSTER_WIDTH;
+    let nav_gap = if compact_route_badge { 12.0 } else { 16.0 };
+    let nav_lead_gap = if left_w > 0.0 {
+        if compact_route_badge { 12.0 } else { 16.0 }
+    } else {
+        0.0
+    };
+    let nav_x = inner_rect.min.x + left_w + nav_lead_gap;
+    let nav_max_w = (inner_rect.max.x - right_w - 8.0 - nav_x).max(0.0);
 
     TopbarLayoutMetrics {
         left_w,
         right_w,
-        avail_center,
-        search_w,
-        search_x,
-        show_kbd,
+        nav_x,
+        nav_max_w,
+        nav_gap,
+        compact_route_badge,
     }
 }
 
@@ -769,9 +814,14 @@ pub fn render_topbar(
         .map(|srv_name| measure_route_pill(ui, tokens, srv_name));
     let route_w = route_layout.as_ref().map(|l| l.width).unwrap_or(0.0);
 
-    let metrics = compute_topbar_metrics(inner_rect, left_prefix_w, route_w);
+    let metrics = compute_topbar_metrics(
+        inner_rect,
+        canvas_rect.width(),
+        left_prefix_w,
+        route_w,
+    );
 
-    // 1. Left Cluster: Conditional Drawer Toggle + Back Button + Server Route Pill
+    // 1. Left Cluster: Drawer Toggle + Back Button + Server Route Selector (pill or 32px badge)
     if metrics.left_w > 0.0 {
         let left_rect = Rect::from_min_size(
             inner_rect.min,
@@ -815,46 +865,6 @@ pub fn render_topbar(
         if let (Some(srv_name), Some(layout)) =
             (state.active_server_name.as_deref(), route_layout)
         {
-            let (pill_rect, pill_resp) =
-                left_ui.allocate_exact_size(vec2(layout.width, CONTROL_HEIGHT), Sense::click());
-            let hovered = pill_resp.hovered();
-            let hover_t = ease_out_cubic(left_ui.ctx().animate_bool_with_time(
-                pill_resp.id.with("route_pill_hover"),
-                hovered,
-                0.12,
-            ));
-
-            if left_ui.is_rect_visible(pill_rect) {
-                let border = tokens.border.lerp_to_gamma(tokens.border_strong, hover_t);
-                paint_frosted_capsule(
-                    &left_ui,
-                    tokens,
-                    pill_rect,
-                    16.0,
-                    tokens.capsule_tint,
-                    border,
-                );
-                if hover_t > 0.01 {
-                    left_ui.painter().rect_filled(
-                        pill_rect,
-                        CornerRadius::same(16),
-                        tokens.hover_bg.gamma_multiply(hover_t),
-                    );
-                }
-
-                let cy = pill_rect.center().y;
-                let mut cursor_x = pill_rect.min.x + 12.0;
-                left_ui
-                    .painter()
-                    .circle_filled(pos2(cursor_x + 4.0, cy), 4.0, tokens.primary);
-                cursor_x += 8.0 + 8.0;
-
-                let name_pos = pos2(cursor_x, cy - layout.name_galley.size().y * 0.5);
-                left_ui
-                    .painter()
-                    .galley(name_pos, layout.name_galley, tokens.text);
-            }
-
             let route_tip = match (&state.active_server_host, state.active_ping_ms) {
                 (Some(h), Some(ms)) if !h.is_empty() => format!(
                     "{} · {} · {} · {ms} ms",
@@ -862,114 +872,236 @@ pub fn render_topbar(
                     tr(state.lang, "切换线路 / 测速", "Switch route / Ping"),
                     display_host(h)
                 ),
-                _ => tr(state.lang, "切换线路 / 测速", "Switch route / Ping").to_string(),
+                (_, Some(ms)) => format!(
+                    "{} · {} · {ms} ms",
+                    srv_name,
+                    tr(state.lang, "切换线路 / 测速", "Switch route / Ping")
+                ),
+                _ => format!(
+                    "{} · {}",
+                    srv_name,
+                    tr(state.lang, "切换线路 / 测速", "Switch route / Ping")
+                ),
             };
-            if pill_resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(route_tip)
-                .clicked()
-            {
-                action = TopbarAction::ToggleRoutePopover;
+
+            if metrics.compact_route_badge {
+                let (badge_rect, badge_resp) = left_ui.allocate_exact_size(
+                    vec2(CIRCLE_BTN_SIZE, CIRCLE_BTN_SIZE),
+                    Sense::click(),
+                );
+                let hovered = badge_resp.hovered();
+                let hover_t = ease_out_cubic(left_ui.ctx().animate_bool_with_time(
+                    badge_resp.id.with("route_badge_hover"),
+                    hovered,
+                    0.12,
+                ));
+                if left_ui.is_rect_visible(badge_rect) {
+                    let border = tokens.border.lerp_to_gamma(tokens.border_strong, hover_t);
+                    paint_frosted_capsule(
+                        &left_ui,
+                        tokens,
+                        badge_rect,
+                        16.0,
+                        tokens.capsule_tint,
+                        border,
+                    );
+                    if hover_t > 0.01 {
+                        left_ui.painter().circle_filled(
+                            badge_rect.center(),
+                            15.0,
+                            tokens.hover_bg.gamma_multiply(hover_t),
+                        );
+                    }
+                    let initial = server_initial(srv_name);
+                    paint_centered_text(
+                        &left_ui,
+                        badge_rect.center(),
+                        &initial,
+                        crate::ui::fonts::medium_font(12.5),
+                        tokens.text,
+                    );
+                    let dot_center = pos2(badge_rect.max.x - 6.0, badge_rect.max.y - 6.0);
+                    let dot_col = if state.active_ping_ms.is_some() {
+                        tokens.success
+                    } else {
+                        tokens.primary
+                    };
+                    left_ui.painter().circle(
+                        dot_center,
+                        3.0,
+                        dot_col,
+                        Stroke::new(1.5, tokens.rail_bg),
+                    );
+                }
+                if badge_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(route_tip)
+                    .clicked()
+                {
+                    action = TopbarAction::ToggleRoutePopover;
+                }
+            } else {
+                let (pill_rect, pill_resp) =
+                    left_ui.allocate_exact_size(vec2(layout.width, CONTROL_HEIGHT), Sense::click());
+                let hovered = pill_resp.hovered();
+                let hover_t = ease_out_cubic(left_ui.ctx().animate_bool_with_time(
+                    pill_resp.id.with("route_pill_hover"),
+                    hovered,
+                    0.12,
+                ));
+
+                if left_ui.is_rect_visible(pill_rect) {
+                    let border = tokens.border.lerp_to_gamma(tokens.border_strong, hover_t);
+                    paint_frosted_capsule(
+                        &left_ui,
+                        tokens,
+                        pill_rect,
+                        16.0,
+                        tokens.capsule_tint,
+                        border,
+                    );
+                    if hover_t > 0.01 {
+                        left_ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(16),
+                            tokens.hover_bg.gamma_multiply(hover_t),
+                        );
+                    }
+
+                    let cy = pill_rect.center().y;
+                    let mut cursor_x = pill_rect.min.x + 12.0;
+                    left_ui
+                        .painter()
+                        .circle_filled(pos2(cursor_x + 4.0, cy), 4.0, tokens.primary);
+                    cursor_x += 8.0 + 8.0;
+
+                    let name_pos = pos2(cursor_x, cy - layout.name_galley.size().y * 0.5);
+                    left_ui
+                        .painter()
+                        .galley(name_pos, layout.name_galley, tokens.text);
+                }
+
+                if pill_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(route_tip)
+                    .clicked()
+                {
+                    action = TopbarAction::ToggleRoutePopover;
+                }
             }
         }
     }
 
-    // 2. Center Cluster: Responsive Frosted Search Pill
-    if metrics.search_w >= 48.0 {
-        let search_rect = Rect::from_min_size(
-            pos2(metrics.search_x, inner_rect.min.y),
-            vec2(metrics.search_w, CONTROL_HEIGHT),
+    // 2. Frameless Text Navigation (首页 / 媒体库 / 跨服 / 收藏 / 未看)
+    if metrics.nav_max_w >= 40.0 {
+        let nav_rect = Rect::from_min_size(
+            pos2(metrics.nav_x, inner_rect.min.y),
+            vec2(metrics.nav_max_w, CONTROL_HEIGHT),
         );
-        let search_id = ui.make_persistent_id("topbar_search_pill");
-        let search_resp = ui
-            .interact(search_rect, search_id, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let hovered = search_resp.hovered();
-        let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
-            search_id.with("hover"),
-            hovered,
-            0.12,
-        ));
+        let mut nav_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(nav_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        nav_ui.set_clip_rect(nav_rect);
+        nav_ui.spacing_mut().item_spacing.x = metrics.nav_gap;
 
-        if ui.is_rect_visible(search_rect) {
-            let border = tokens.border.lerp_to_gamma(tokens.primary, hover_t);
-            paint_frosted_capsule(
-                ui,
-                tokens,
-                search_rect,
-                16.0,
-                tokens.capsule_tint,
-                border,
+        let nav_items: [(TopbarNavTab, &str, TopbarAction, bool); 5] = [
+            (
+                TopbarNavTab::Home,
+                common::nav_home(state.lang),
+                TopbarAction::NavigateHome,
+                true,
+            ),
+            (
+                TopbarNavTab::Libraries,
+                common::nav_libraries(state.lang),
+                TopbarAction::NavigateLibraries,
+                has_server,
+            ),
+            (
+                TopbarNavTab::Federated,
+                common::nav_federated(state.lang),
+                TopbarAction::NavigateFederated,
+                state.has_any_server,
+            ),
+            (
+                TopbarNavTab::Favorites,
+                common::nav_favorites(state.lang),
+                TopbarAction::NavigateFavorites,
+                has_server,
+            ),
+            (
+                TopbarNavTab::Unplayed,
+                common::nav_unplayed(state.lang),
+                TopbarAction::NavigateUnplayed,
+                has_server,
+            ),
+        ];
+
+        let nav_font = crate::ui::fonts::medium_font(13.0);
+        for (tab, label, nav_act, enabled) in nav_items {
+            let measure = nav_ui.painter().layout_no_wrap(
+                label.to_string(),
+                nav_font.clone(),
+                tokens.text,
             );
-            if hover_t > 0.01 {
-                ui.painter().rect_filled(
-                    search_rect,
-                    CornerRadius::same(16),
-                    tokens.hover_bg.gamma_multiply(hover_t),
+            let item_w = measure.size().x.ceil() + 4.0;
+            let (item_rect, resp) = nav_ui.allocate_exact_size(
+                vec2(item_w, CONTROL_HEIGHT),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let active = enabled && state.active_nav == tab;
+            let hovered = enabled && resp.hovered();
+            let hover_t = ease_out_cubic(nav_ui.ctx().animate_bool_with_time(
+                resp.id.with("topbar_nav_hover"),
+                hovered,
+                0.12,
+            ));
+
+            if nav_ui.is_rect_visible(item_rect) {
+                let fg = if !enabled {
+                    tokens.tertiary
+                } else if active {
+                    tokens.text
+                } else {
+                    tokens.muted.lerp_to_gamma(tokens.text, hover_t)
+                };
+                let galley = nav_ui.painter().layout_no_wrap(
+                    label.to_string(),
+                    nav_font.clone(),
+                    fg,
                 );
+                let text_pos = pos2(
+                    item_rect.center().x - galley.size().x * 0.5,
+                    item_rect.center().y - galley.size().y * 0.5,
+                );
+                nav_ui.painter().galley(text_pos, galley, fg);
+
+                if active {
+                    let line_rect = Rect::from_min_max(
+                        pos2(item_rect.min.x + 2.0, item_rect.max.y - 2.5),
+                        pos2(item_rect.max.x - 2.0, item_rect.max.y - 0.5),
+                    );
+                    nav_ui.painter().rect_filled(
+                        line_rect,
+                        CornerRadius::same(1),
+                        tokens.primary,
+                    );
+                }
             }
 
-            let cy = search_rect.center().y;
-            paint_icon(
-                ui,
-                pos2(search_rect.min.x + 16.0, cy),
-                regular::MAGNIFYING_GLASS,
-                14.5,
-                tokens.muted,
-            );
-
-            let right_text_limit = if metrics.show_kbd {
-                let kbd_w = 46.0;
-                let kbd_rect = Rect::from_min_size(
-                    pos2(search_rect.max.x - kbd_w - 7.0, cy - 10.0),
-                    vec2(kbd_w, 20.0),
-                );
-                ui.painter()
-                    .rect_filled(kbd_rect, CornerRadius::same(6), tokens.surface_highest);
-                ui.painter().text(
-                    kbd_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "Ctrl+K",
-                    FontId::monospace(9.5),
-                    tokens.muted,
-                );
-                kbd_rect.min.x - 8.0
-            } else {
-                search_rect.max.x - 12.0
-            };
-
-            let viewport_w = ui.ctx().content_rect().width();
-            let placeholder = if viewport_w >= 1120.0 && metrics.search_w >= 210.0 {
-                tr(
-                    state.lang,
-                    "搜索影片、剧集、演员…",
-                    "Search movies, shows, cast…",
-                )
-            } else {
-                tr(state.lang, "搜电影", "Search movies")
-            };
-
-            let max_hint_w = (right_text_limit - (search_rect.min.x + 32.0)).max(12.0);
-            let mut hint_job = egui::text::LayoutJob::simple_singleline(
-                placeholder.to_string(),
-                FontId::proportional(13.0),
-                tokens.muted,
-            );
-            hint_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(max_hint_w);
-            let hint_galley = ui.painter().layout_job(hint_job);
-            ui.painter().galley(
-                pos2(search_rect.min.x + 32.0, cy - hint_galley.size().y * 0.5),
-                hint_galley,
-                tokens.muted,
-            );
-        }
-
-        if search_resp.clicked() {
-            action = TopbarAction::OpenCommandSearch;
+            if enabled && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                action = nav_act;
+            }
         }
     }
 
-    // 3. Right Cluster (right-to-left, strictly bounded within right_w)
+    // 3. Right Cluster (right-to-left, strictly bounded within right_w = 342px)
     let right_rect = Rect::from_min_size(
         pos2(inner_rect.max.x - metrics.right_w, inner_rect.min.y),
         vec2(metrics.right_w, CONTROL_HEIGHT),
@@ -1064,6 +1196,20 @@ pub fn render_topbar(
         action = TopbarAction::ToggleUtilityPopover;
     }
 
+    // (5) Frosted-glass Search Circular Button (32x32 MAGNIFYING_GLASS, opens CommandSearch / Ctrl+K)
+    if topbar_circle_button(
+        &mut right_ui,
+        tokens,
+        regular::MAGNIFYING_GLASS,
+        false,
+        false,
+        tr(state.lang, "搜索 (Ctrl+K)", "Search (Ctrl+K)"),
+    )
+    .clicked()
+    {
+        action = TopbarAction::OpenCommandSearch;
+    }
+
     if state.utility_popover_open {
         let pop_act = render_utility_popover(
             ui.ctx(),
@@ -1112,13 +1258,16 @@ mod tests {
     }
 
     #[test]
-    fn four_digit_latency_pill_grows_without_overlapping_drive_or_search() {
+    fn right_cluster_is_342px_and_utility_popover_shows_telemetry_without_overlap() {
         let ctx = Context::default();
         crate::ui::fonts::install_fonts(&ctx);
         let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
         let state_closed = TopbarState {
             can_go_back: true,
-            active_server_name: Some("UHD".into()),
+            show_sidebar_toggle: true,
+            active_nav: TopbarNavTab::Home,
+            has_any_server: true,
+            active_server_name: Some("VeryLongServerNameThatShouldClampAt135Px".into()),
             active_server_host: Some("https://media.example.invalid".into()),
             active_ping_ms: Some(1411),
             mpv_available: true,
@@ -1134,13 +1283,14 @@ mod tests {
             ..state_closed.clone()
         };
 
-        let canvas_rect = Rect::from_min_size(pos2(240.0, 0.0), vec2(1040.0, 720.0));
+        let canvas_rect = Rect::from_min_size(pos2(60.0, 0.0), vec2(1220.0, 720.0));
         let bar_rect = Rect::from_min_size(
             canvas_rect.min,
             vec2(canvas_rect.width(), TOPBAR_EXPANDED_HEIGHT),
         );
         let inner_rect = bar_rect.shrink2(vec2(18.0, 10.0));
         let mut metrics_out = None;
+        let mut route_w_out = 0.0;
         let mut closed_out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
@@ -1148,10 +1298,16 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let route = measure_route_pill(ui, &tokens, "UHD");
+                let route = measure_route_pill(
+                    ui,
+                    &tokens,
+                    state_closed.active_server_name.as_deref().unwrap(),
+                );
+                route_w_out = route.width;
                 let m = compute_topbar_metrics(
                     inner_rect,
-                    CIRCLE_BTN_SIZE + LEFT_CLUSTER_GAP,
+                    canvas_rect.width(),
+                    (CIRCLE_BTN_SIZE + LEFT_CLUSTER_GAP) * 2.0,
                     route.width,
                 );
                 metrics_out = Some(m);
@@ -1161,11 +1317,9 @@ mod tests {
         closed_out.textures_delta.clear();
 
         let m = metrics_out.unwrap();
-        let utility_min_x = inner_rect.max.x - m.right_w;
-        assert!(
-            m.search_x + m.search_w + 8.0 <= utility_min_x + 0.01,
-            "search pill collided with compact right cluster"
-        );
+        assert!((m.right_w - 342.0).abs() <= 0.01);
+        assert!(route_w_out <= MAX_ROUTE_PILL_WIDTH + 0.01);
+        assert!(!m.compact_route_badge);
 
         let closed_texts = collect_text_shapes_with_rects(&closed_out.shapes);
         assert!(
@@ -1211,75 +1365,261 @@ mod tests {
     }
 
     #[test]
-    fn lang_control_and_theme_toggle_and_min_width_960_have_zero_overlap() {
+    fn min_width_960_renders_compact_route_badge_and_all_five_nav_links_without_overlap() {
         let ctx = Context::default();
+        crate::ui::fonts::install_fonts(&ctx);
         let tokens = ThemeTokens::for_mode(ThemeMode::Light);
-        let state = TopbarState {
-            can_go_back: true,
-            show_sidebar_toggle: true,
-            active_server_name: Some("UHD".into()),
-            active_server_host: Some("https://stream.example.invalid".into()),
-            active_ping_ms: Some(1411),
-            mpv_available: true,
-            top_scrolled: true,
-            lang: UiLang::Zh,
-            theme: ThemeMode::Light,
-            ..Default::default()
-        };
 
-        // 960px total window width minus 60px collapsed rail => 900px canvas width
+        // 960px total window width minus 60px rail => 900px canvas width (< 1080px)
         let canvas_rect = Rect::from_min_size(pos2(60.0, 0.0), vec2(900.0, 620.0));
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
+        let bar_rect = Rect::from_min_size(
+            canvas_rect.min,
+            vec2(canvas_rect.width(), TOPBAR_EXPANDED_HEIGHT),
+        );
+        let inner_rect = bar_rect.shrink2(vec2(18.0, 10.0));
+
+        for (lang, expected_labels) in [
+            (
+                UiLang::En,
+                ["Home", "Libraries", "Federated", "Favorites", "Unplayed"],
+            ),
+            (
+                UiLang::Zh,
+                ["首页", "媒体库", "跨服", "收藏", "未看"],
+            ),
+        ] {
+            let state = TopbarState {
+                can_go_back: true,
+                show_sidebar_toggle: true,
+                active_nav: TopbarNavTab::Libraries,
+                has_any_server: true,
+                active_server_name: Some("UHD-Main".into()),
+                active_server_host: Some("https://stream.example.invalid".into()),
+                active_ping_ms: Some(1411),
+                mpv_available: true,
+                top_scrolled: true,
+                lang,
+                theme: ThemeMode::Light,
+                ..Default::default()
+            };
+
+            let mut metrics_out = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let route = measure_route_pill(ui, &tokens, "UHD-Main");
+                    let left_prefix_w = (CIRCLE_BTN_SIZE + LEFT_CLUSTER_GAP) * 2.0;
+                    let m = compute_topbar_metrics(
+                        inner_rect,
+                        canvas_rect.width(),
+                        left_prefix_w,
+                        route.width,
+                    );
+                    metrics_out = Some(m);
+                    let _ = render_topbar(ui, &tokens, &state, canvas_rect);
+                },
+            );
+            out.textures_delta.clear();
+
+            let m = metrics_out.unwrap();
+            assert!(m.compact_route_badge);
+            assert!((m.left_w - (32.0 * 3.0 + 8.0 * 2.0)).abs() <= 0.1);
+
+            let texts = collect_text_shapes_with_rects(&out.shapes);
+            // Compact 32x32 route badge shows initial "U" instead of full "UHD-Main"
+            assert!(texts.iter().any(|(_, t)| t == "U"));
+            assert!(!texts.iter().any(|(_, t)| t == "UHD-Main"));
+
+            let right_cluster_min_x = inner_rect.max.x - m.right_w;
+            let mut prev_max_x = inner_rect.min.x + m.left_w;
+            for label in expected_labels {
+                let rect = texts
+                    .iter()
+                    .find(|(_, t)| t == label)
+                    .map(|(r, _)| *r)
+                    .unwrap_or_else(|| panic!("missing nav label '{label}' at 960x620 ({lang:?})"));
+                assert!(
+                    rect.min.x > prev_max_x,
+                    "nav label '{label}' overlapped previous element ({prev_max_x} vs {})",
+                    rect.min.x
+                );
+                assert!(
+                    rect.max.x <= right_cluster_min_x - 7.5,
+                    "nav label '{label}' ({}) collided with right cluster ({right_cluster_min_x})",
+                    rect.max.x
+                );
+                prev_max_x = rect.max.x;
+            }
+        }
+    }
+
+    #[test]
+    fn search_circle_button_and_frameless_text_nav_emit_actions_and_respect_disabled() {
+        let ctx = Context::default();
+        crate::ui::fonts::install_fonts(&ctx);
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let canvas_rect = Rect::from_min_size(pos2(60.0, 0.0), vec2(1220.0, 720.0));
+
+        // Search circle button center: inner_rect.max.x = 1262, right_w = 342 -> min_x = 920 -> center (936, 26)
+        let search_pos = pos2(936.0, 26.0);
+        let state = TopbarState {
+            can_go_back: false,
+            show_sidebar_toggle: true,
+            active_nav: TopbarNavTab::Home,
+            has_any_server: true,
+            active_server_name: Some("Main".into()),
+            mpv_available: true,
+            lang: UiLang::En,
+            theme: ThemeMode::Dark,
             ..Default::default()
         };
 
-        let mut metrics_out = None;
-        let mut out = ctx.run_ui(raw, |ui| {
-            let bar_rect = Rect::from_min_size(
-                canvas_rect.min,
-                vec2(canvas_rect.width(), TOPBAR_EXPANDED_HEIGHT),
+        let mut warmup = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_topbar(ui, &tokens, &state, canvas_rect);
+            },
+        );
+        let texts = collect_text_shapes_with_rects(&warmup.shapes);
+        warmup.textures_delta.clear();
+
+        let mut search_act = TopbarAction::None;
+        for (t, pressed) in [(0.05, true), (0.10, false)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(search_pos),
+                        egui::Event::PointerButton {
+                            pos: search_pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let a = render_topbar(ui, &tokens, &state, canvas_rect);
+                    if a != TopbarAction::None {
+                        search_act = a;
+                    }
+                },
             );
-            let inner_rect = bar_rect.shrink2(vec2(18.0, 10.0));
-            let route = measure_route_pill(ui, &tokens, "UHD");
-            let left_prefix_w = (CIRCLE_BTN_SIZE + LEFT_CLUSTER_GAP) * 2.0;
-            let m = compute_topbar_metrics(inner_rect, left_prefix_w, route.width);
-            metrics_out = Some((inner_rect, m));
-            let _ = render_topbar(ui, &tokens, &state, canvas_rect);
-        });
-        out.textures_delta.clear();
+            out.textures_delta.clear();
+        }
+        assert_eq!(search_act, TopbarAction::OpenCommandSearch);
 
-        let (inner_rect, m) = metrics_out.unwrap();
-        assert!(
-            m.search_w <= m.avail_center + 0.01,
-            "search_w ({}) exceeded avail_center ({})",
-            m.search_w,
-            m.avail_center
-        );
-        assert!(
-            m.search_x >= inner_rect.min.x + m.left_w + 7.9,
-            "search pill overlapped left cluster: search_x={}, left_end={}",
-            m.search_x,
-            inner_rect.min.x + m.left_w
-        );
-        assert!(
-            m.search_x + m.search_w <= inner_rect.max.x - m.right_w - 7.9,
-            "search pill overlapped right cluster: search_end={}, right_start={}",
-            m.search_x + m.search_w,
-            inner_rect.max.x - m.right_w
-        );
+        for (label, expected_act) in [
+            ("Home", TopbarAction::NavigateHome),
+            ("Libraries", TopbarAction::NavigateLibraries),
+            ("Federated", TopbarAction::NavigateFederated),
+            ("Favorites", TopbarAction::NavigateFavorites),
+            ("Unplayed", TopbarAction::NavigateUnplayed),
+        ] {
+            let pos = texts
+                .iter()
+                .find(|(_, t)| t == label)
+                .map(|(r, _)| r.center())
+                .unwrap_or_else(|| panic!("missing nav link '{label}'"));
+            let mut act = TopbarAction::None;
+            for (dt, pressed) in [(0.15, true), (0.20, false)] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                        time: Some(dt),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let a = render_topbar(ui, &tokens, &state, canvas_rect);
+                        if a != TopbarAction::None {
+                            act = a;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert_eq!(act, expected_act);
+        }
 
-        let right_end = inner_rect.max.x;
-        let win_min_x = right_end - WINDOW_CAPSULE_WIDTH;
-        let theme_max_x = win_min_x - RIGHT_CLUSTER_GAP;
-        let theme_min_x = theme_max_x - THEME_TOGGLE_WIDTH;
-        let lang_max_x = theme_min_x - RIGHT_CLUSTER_GAP;
-        let lang_min_x = lang_max_x - LANG_CONTROL_WIDTH;
-        let util_max_x = lang_min_x - RIGHT_CLUSTER_GAP;
-        let util_min_x = util_max_x - CIRCLE_BTN_SIZE;
-        assert!(lang_max_x <= theme_min_x - 5.9);
-        assert!(util_max_x <= lang_min_x - 5.9);
-        assert!(util_min_x > inner_rect.min.x + m.left_w);
+        // Disabled server-scoped nav links when no server is configured must not click
+        let no_srv_state = TopbarState {
+            can_go_back: false,
+            show_sidebar_toggle: true,
+            active_nav: TopbarNavTab::Home,
+            has_any_server: false,
+            active_server_name: None,
+            lang: UiLang::En,
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let mut warmup2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(0.30),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_topbar(ui, &tokens, &no_srv_state, canvas_rect);
+            },
+        );
+        let texts2 = collect_text_shapes_with_rects(&warmup2.shapes);
+        warmup2.textures_delta.clear();
+        for disabled_label in ["Libraries", "Federated", "Favorites", "Unplayed"] {
+            let pos = texts2
+                .iter()
+                .find(|(_, t)| t == disabled_label)
+                .map(|(r, _)| r.center())
+                .unwrap();
+            let mut act = TopbarAction::None;
+            for (dt, pressed) in [(0.35, true), (0.40, false)] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                        time: Some(dt),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let a = render_topbar(ui, &tokens, &no_srv_state, canvas_rect);
+                        if a != TopbarAction::None {
+                            act = a;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert_eq!(
+                act,
+                TopbarAction::None,
+                "disabled nav link '{disabled_label}' must not emit navigation action"
+            );
+        }
     }
 
     #[test]
@@ -1553,6 +1893,46 @@ mod tests {
                 .iter()
                 .any(|cs| has_bottom_divider(&cs.shape, TOPBAR_EXPANDED_HEIGHT)),
             "scrolled frosted topbar must not paint a full-width bottom divider line"
+        );
+    }
+
+    #[test]
+    fn unscrolled_topbar_is_transparent_at_y0() {
+        let ctx = Context::default();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let state = TopbarState {
+            active_server_name: Some("Home".into()),
+            top_scrolled: false,
+            lang: UiLang::Zh,
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let canvas_rect = Rect::from_min_size(pos2(60.0, 0.0), vec2(1220.0, 720.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_topbar(ui, &tokens, &state, canvas_rect);
+            },
+        );
+        out.textures_delta.clear();
+
+        fn has_full_width_bar_fill(shape: &egui::epaint::Shape, min_w: f32) -> bool {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_full_width_bar_fill(s, min_w)),
+                egui::epaint::Shape::Rect(rs) => {
+                    rs.rect.width() >= min_w && rs.fill != Color32::TRANSPARENT
+                }
+                _ => false,
+            }
+        }
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|cs| has_full_width_bar_fill(&cs.shape, canvas_rect.width() * 0.8)),
+            "unscrolled topbar must float transparently at y=0 without opaque bar fill"
         );
     }
 }

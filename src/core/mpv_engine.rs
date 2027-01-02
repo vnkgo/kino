@@ -1,23 +1,81 @@
 use crate::core::emby::{build_emby_auth_value, redact_sensitive, ExternalSubtitleSpec};
 use crate::core::event_bus::{CoreEvent, CoreEventBus};
+use crate::core::libmpv_sys::{
+    self, mpv_event_end_file, mpv_event_property, mpv_handle, mpv_node, mpv_opengl_fbo,
+    mpv_opengl_init_params, mpv_render_context, mpv_render_param, wgl_get_proc_address,
+    LibmpvApi, OwnedMpvNode, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
+    MPV_END_FILE_REASON_QUIT, MPV_END_FILE_REASON_REDIRECT, MPV_END_FILE_REASON_STOP,
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE,
+    MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NODE,
+    MPV_FORMAT_NODE_ARRAY, MPV_FORMAT_NONE, MPV_FORMAT_OSD_STRING, MPV_FORMAT_STRING,
+    MPV_RENDER_API_TYPE_OPENGL, MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
+    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO,
+    MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
+};
 use crate::core::store::{ConfigStore, PlayerSettings, ServerProfile};
 use crate::core::stream_proxy::{ProxyRegisterRequest, StreamProxyManager};
 use crate::win32::video_host::{self, VideoHost};
+use eframe::egui_glow::glow::{self, HasContext as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 const MANAGED_CACHE_SUBDIR: &str = "nerv-mpv-cache";
 const MANAGED_CACHE_MARKER: &str = ".nerv-cache";
+
+const OBSERVED_PROPERTIES: [&str; 37] = [
+    "pause",
+    "time-pos",
+    "duration",
+    "volume",
+    "mute",
+    "speed",
+    "sub-delay",
+    "audio-delay",
+    "demuxer-cache-duration",
+    "cache-speed",
+    "demuxer-cache-state",
+    "paused-for-cache",
+    "eof-reached",
+    "hwdec-current",
+    "video-codec",
+    "audio-codec-name",
+    "video-bitrate",
+    "audio-bitrate",
+    "frame-drop-count",
+    "decoder-frame-drop-count",
+    "estimated-vf-fps",
+    "video-params",
+    "audio-params",
+    "track-list",
+    "chapter-list",
+    "ab-loop-a",
+    "ab-loop-b",
+    "sid",
+    "sub-visibility",
+    "sub-text",
+    "secondary-sid",
+    "secondary-sub-delay",
+    "secondary-sub-pos",
+    "secondary-sub-visibility",
+    "secondary-sub-text",
+    "secondary-sub-scale",
+    "secondary-sub-ass-override",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -235,7 +293,866 @@ pub struct MpvLaunchContext {
     pub event_sink: Option<MpvEventCallback>,
 }
 
-struct ActiveMpv {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MpvBackendKind {
+    InProcessLibmpv,
+    #[default]
+    ExternalMpv,
+}
+
+impl MpvBackendKind {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::InProcessLibmpv => "libmpv-opengl",
+            Self::ExternalMpv => "external-mpv",
+        }
+    }
+}
+
+struct SendMpvHandle(*mut mpv_handle);
+unsafe impl Send for SendMpvHandle {}
+unsafe impl Sync for SendMpvHandle {}
+
+struct SendMpvRenderCtx(*mut mpv_render_context);
+unsafe impl Send for SendMpvRenderCtx {}
+unsafe impl Sync for SendMpvRenderCtx {}
+
+struct SendVoidPtr(*mut c_void);
+unsafe impl Send for SendVoidPtr {}
+unsafe impl Sync for SendVoidPtr {}
+
+struct PendingRenderInit {
+    session_id: u64,
+    api: Arc<LibmpvApi>,
+    mpv: SendMpvHandle,
+    stop_flag: Arc<AtomicBool>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
+    cmd_thread: Option<std::thread::JoinHandle<()>>,
+    ready_tx: std_mpsc::Sender<Result<(), String>>,
+}
+
+struct ActiveRenderSession {
+    session_id: u64,
+    api: Arc<LibmpvApi>,
+    render_ctx: SendMpvRenderCtx,
+    mpv: SendMpvHandle,
+    cb_ctx_ptr: SendVoidPtr,
+    stop_flag: Arc<AtomicBool>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
+    cmd_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct PendingRenderTeardown {
+    _session_id: u64,
+    api: Arc<LibmpvApi>,
+    render_ctx: Option<SendMpvRenderCtx>,
+    mpv: SendMpvHandle,
+    cb_ctx_ptr: Option<SendVoidPtr>,
+    stop_flag: Arc<AtomicBool>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
+    cmd_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct MpvVideoSurface {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    w: i32,
+    h: i32,
+    has_rendered_frame: bool,
+}
+
+impl MpvVideoSurface {
+    unsafe fn create(gl: &glow::Context, w: i32, h: i32) -> Result<Self, String> {
+        let tex = gl
+            .create_texture()
+            .map_err(|e| format!("create_texture: {e}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w,
+            h,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
+        let fbo = gl
+            .create_framebuffer()
+            .map_err(|e| format!("create_framebuffer: {e}"))?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            return Err(format!("libmpv video FBO incomplete: 0x{status:X}"));
+        }
+
+        Ok(Self {
+            fbo,
+            tex,
+            w,
+            h,
+            has_rendered_frame: false,
+        })
+    }
+
+    unsafe fn ensure_size(&mut self, gl: &glow::Context, w: i32, h: i32) -> bool {
+        if self.w == w && self.h == h {
+            return false;
+        }
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w,
+            h,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        self.w = w;
+        self.h = h;
+        true
+    }
+
+    unsafe fn destroy(self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.tex);
+    }
+}
+
+#[derive(Default)]
+struct RenderBridgeState {
+    pending_init: Option<PendingRenderInit>,
+    in_flight_init_session: Option<u64>,
+    cancelled_inits: HashSet<u64>,
+    active_session: Option<ActiveRenderSession>,
+    pending_teardowns: VecDeque<PendingRenderTeardown>,
+    surface: Option<MpvVideoSurface>,
+}
+
+pub struct MpvRenderBridge {
+    inner: Mutex<RenderBridgeState>,
+    egui_ctx: Mutex<Option<egui::Context>>,
+    libmpv_active: AtomicBool,
+}
+
+impl Default for MpvRenderBridge {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(RenderBridgeState::default()),
+            egui_ctx: Mutex::new(None),
+            libmpv_active: AtomicBool::new(false),
+        }
+    }
+}
+
+unsafe extern "C" fn on_mpv_render_update(ctx_ptr: *mut c_void) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    let bridge = &*(ctx_ptr as *const MpvRenderBridge);
+    if let Ok(guard) = bridge.egui_ctx.lock() {
+        if let Some(ref ctx) = *guard {
+            ctx.request_repaint();
+        }
+    }
+}
+
+struct SavedGlState {
+    draw_fbo: Option<glow::NativeFramebuffer>,
+    read_fbo: Option<glow::NativeFramebuffer>,
+    viewport: [i32; 4],
+    scissor_test: bool,
+    scissor_box: [i32; 4],
+    blend: bool,
+    blend_src_rgb: i32,
+    blend_dst_rgb: i32,
+    blend_src_alpha: i32,
+    blend_dst_alpha: i32,
+    blend_eq_rgb: i32,
+    blend_eq_alpha: i32,
+    depth_test: bool,
+    cull_face: bool,
+    dither: bool,
+    active_texture: u32,
+    current_program: Option<glow::NativeProgram>,
+    vertex_array_binding: Option<glow::NativeVertexArray>,
+    array_buffer_binding: Option<glow::NativeBuffer>,
+    texture_binding_2d: Option<glow::NativeTexture>,
+    color_writemask: [bool; 4],
+    unpack_alignment: i32,
+}
+
+impl SavedGlState {
+    unsafe fn capture(gl: &glow::Context) -> Self {
+        let mut viewport = [0i32; 4];
+        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        let mut scissor_box = [0i32; 4];
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+        Self {
+            draw_fbo: gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            read_fbo: gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+            viewport,
+            scissor_test: gl.is_enabled(glow::SCISSOR_TEST),
+            scissor_box,
+            blend: gl.is_enabled(glow::BLEND),
+            blend_src_rgb: gl.get_parameter_i32(glow::BLEND_SRC_RGB),
+            blend_dst_rgb: gl.get_parameter_i32(glow::BLEND_DST_RGB),
+            blend_src_alpha: gl.get_parameter_i32(glow::BLEND_SRC_ALPHA),
+            blend_dst_alpha: gl.get_parameter_i32(glow::BLEND_DST_ALPHA),
+            blend_eq_rgb: gl.get_parameter_i32(glow::BLEND_EQUATION_RGB),
+            blend_eq_alpha: gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA),
+            depth_test: gl.is_enabled(glow::DEPTH_TEST),
+            cull_face: gl.is_enabled(glow::CULL_FACE),
+            dither: gl.is_enabled(glow::DITHER),
+            active_texture: gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32,
+            current_program: gl.get_parameter_program(glow::CURRENT_PROGRAM),
+            vertex_array_binding: gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING),
+            array_buffer_binding: gl.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING),
+            texture_binding_2d: gl.get_parameter_texture(glow::TEXTURE_BINDING_2D),
+            color_writemask: gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK),
+            unpack_alignment: gl.get_parameter_i32(glow::UNPACK_ALIGNMENT),
+        }
+    }
+
+    unsafe fn restore(&self, gl: &glow::Context) {
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.draw_fbo);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.read_fbo);
+        gl.viewport(
+            self.viewport[0],
+            self.viewport[1],
+            self.viewport[2],
+            self.viewport[3],
+        );
+        if self.scissor_test {
+            gl.enable(glow::SCISSOR_TEST);
+        } else {
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        gl.scissor(
+            self.scissor_box[0],
+            self.scissor_box[1],
+            self.scissor_box[2],
+            self.scissor_box[3],
+        );
+        if self.blend {
+            gl.enable(glow::BLEND);
+        } else {
+            gl.disable(glow::BLEND);
+        }
+        gl.blend_func_separate(
+            self.blend_src_rgb as u32,
+            self.blend_dst_rgb as u32,
+            self.blend_src_alpha as u32,
+            self.blend_dst_alpha as u32,
+        );
+        gl.blend_equation_separate(self.blend_eq_rgb as u32, self.blend_eq_alpha as u32);
+        if self.depth_test {
+            gl.enable(glow::DEPTH_TEST);
+        } else {
+            gl.disable(glow::DEPTH_TEST);
+        }
+        if self.cull_face {
+            gl.enable(glow::CULL_FACE);
+        } else {
+            gl.disable(glow::CULL_FACE);
+        }
+        if self.dither {
+            gl.enable(glow::DITHER);
+        } else {
+            gl.disable(glow::DITHER);
+        }
+        gl.active_texture(self.active_texture);
+        gl.bind_texture(glow::TEXTURE_2D, self.texture_binding_2d);
+        gl.use_program(self.current_program);
+        gl.bind_vertex_array(self.vertex_array_binding);
+        gl.bind_buffer(glow::ARRAY_BUFFER, self.array_buffer_binding);
+        gl.color_mask(
+            self.color_writemask[0],
+            self.color_writemask[1],
+            self.color_writemask[2],
+            self.color_writemask[3],
+        );
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack_alignment);
+    }
+}
+
+fn send_mpv_quit_async(api: &LibmpvApi, mpv: *mut mpv_handle) {
+    if mpv.is_null() {
+        return;
+    }
+    if let Ok(c_quit) = CString::new("quit") {
+        let ptrs = [c_quit.as_ptr(), ptr::null()];
+        unsafe {
+            (api.mpv_command_async)(mpv, 0, ptrs.as_ptr());
+        }
+    }
+}
+
+fn execute_teardown_on_gl_thread(td: PendingRenderTeardown) {
+    if let Some(rc) = td.render_ctx {
+        unsafe {
+            (td.api.mpv_render_context_set_update_callback)(rc.0, None, ptr::null_mut());
+            (td.api.mpv_render_context_free)(rc.0);
+        }
+    }
+    send_mpv_quit_async(&td.api, td.mpv.0);
+    td.stop_flag.store(true, Ordering::SeqCst);
+    if !td.mpv.0.is_null() {
+        unsafe {
+            (td.api.mpv_wakeup)(td.mpv.0);
+        }
+    }
+    if let Some(h) = td.cmd_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = td.event_thread {
+        let _ = h.join();
+    }
+    if !td.mpv.0.is_null() {
+        unsafe {
+            (td.api.mpv_terminate_destroy)(td.mpv.0);
+        }
+    }
+    if let Some(cb_ptr) = td.cb_ctx_ptr {
+        if !cb_ptr.0.is_null() {
+            unsafe {
+                drop(Arc::from_raw(cb_ptr.0 as *const MpvRenderBridge));
+            }
+        }
+    }
+    drop(td.api);
+}
+
+impl MpvRenderBridge {
+    pub fn set_egui_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn wake_root_viewport(&self) {
+        if let Ok(guard) = self.egui_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::RequestPaintWhileHidden,
+                );
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn is_session_active(&self, session_id: u64) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard
+            .active_session
+            .as_ref()
+            .map(|s| s.session_id == session_id)
+            .unwrap_or(false)
+    }
+
+    fn enqueue_teardown_by_session(self: &Arc<Self>, session_id: u64) {
+        self.libmpv_active.store(false, Ordering::Release);
+
+        let mut immediate_td: Option<PendingRenderTeardown> = None;
+        let mut needs_gl_wake = false;
+        {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard
+                .pending_init
+                .as_ref()
+                .map(|p| p.session_id == session_id)
+                .unwrap_or(false)
+            {
+                if let Some(pi) = guard.pending_init.take() {
+                    send_mpv_quit_async(&pi.api, pi.mpv.0);
+                    pi.stop_flag.store(true, Ordering::SeqCst);
+                    if !pi.mpv.0.is_null() {
+                        unsafe {
+                            (pi.api.mpv_wakeup)(pi.mpv.0);
+                        }
+                    }
+                    let _ = pi.ready_tx.send(Err("libmpv 会话已取消".to_string()));
+                    immediate_td = Some(PendingRenderTeardown {
+                        _session_id: session_id,
+                        api: pi.api,
+                        render_ctx: None,
+                        mpv: pi.mpv,
+                        cb_ctx_ptr: None,
+                        stop_flag: pi.stop_flag,
+                        event_thread: pi.event_thread,
+                        cmd_thread: pi.cmd_thread,
+                    });
+                }
+            } else if guard.in_flight_init_session == Some(session_id) {
+                guard.cancelled_inits.insert(session_id);
+                needs_gl_wake = true;
+            } else if guard
+                .active_session
+                .as_ref()
+                .map(|s| s.session_id == session_id)
+                .unwrap_or(false)
+            {
+                let active = guard.active_session.take().unwrap();
+                send_mpv_quit_async(&active.api, active.mpv.0);
+                active.stop_flag.store(true, Ordering::SeqCst);
+                if !active.mpv.0.is_null() {
+                    unsafe {
+                        (active.api.mpv_wakeup)(active.mpv.0);
+                    }
+                }
+                guard.pending_teardowns.push_back(PendingRenderTeardown {
+                    _session_id: session_id,
+                    api: active.api,
+                    render_ctx: Some(active.render_ctx),
+                    mpv: active.mpv,
+                    cb_ctx_ptr: Some(active.cb_ctx_ptr),
+                    stop_flag: active.stop_flag,
+                    event_thread: active.event_thread,
+                    cmd_thread: active.cmd_thread,
+                });
+                needs_gl_wake = true;
+            }
+        }
+
+        if let Some(td) = immediate_td {
+            execute_teardown_on_gl_thread(td);
+        }
+        if needs_gl_wake {
+            self.wake_root_viewport();
+        }
+    }
+
+    pub fn has_pending_render_work(&self) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.pending_init.is_some() || !guard.pending_teardowns.is_empty()
+    }
+
+    pub fn is_inprocess_libmpv_active(&self) -> bool {
+        self.libmpv_active.load(Ordering::Acquire)
+    }
+
+    pub fn can_use_inprocess_libmpv(&self) -> bool {
+        libmpv_sys::has_libmpv_candidate()
+    }
+
+    pub fn backend_kind(&self) -> MpvBackendKind {
+        if self.is_inprocess_libmpv_active() {
+            MpvBackendKind::InProcessLibmpv
+        } else {
+            MpvBackendKind::ExternalMpv
+        }
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        self.backend_kind().as_label()
+    }
+
+    pub fn process_gl_render_work(self: &Arc<Self>, gl: &glow::Context, egui_ctx: &egui::Context) {
+        self.set_egui_ctx(egui_ctx.clone());
+
+        // 1. Drain all PendingRenderTeardown items first in strict GL teardown order.
+        loop {
+            let td = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    break;
+                };
+                guard.pending_teardowns.pop_front()
+            };
+            let Some(td) = td else {
+                break;
+            };
+            execute_teardown_on_gl_thread(td);
+        }
+
+        // 2. Take any PendingRenderInit to execute mpv_render_context_create on this GL thread.
+        let init_opt = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let init = guard.pending_init.take();
+            if let Some(ref i) = init {
+                guard.in_flight_init_session = Some(i.session_id);
+            }
+            init
+        };
+
+        if let Some(init) = init_opt {
+            let api = init.api;
+            let mut render_ctx: *mut mpv_render_context = ptr::null_mut();
+            let init_res: Result<(SendMpvRenderCtx, SendVoidPtr), String> = unsafe {
+                let saved = SavedGlState::capture(gl);
+                while gl.get_error() != glow::NO_ERROR {}
+
+                let mut gl_init = mpv_opengl_init_params {
+                    get_proc_address: Some(wgl_get_proc_address),
+                    get_proc_address_ctx: api.opengl32_ctx_ptr(),
+                };
+                let mut adv_ctrl: c_int = 0;
+                let mut params = [
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_API_TYPE,
+                        data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                        data: &mut gl_init as *mut _ as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_ADVANCED_CONTROL,
+                        data: &mut adv_ctrl as *mut _ as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_INVALID,
+                        data: ptr::null_mut(),
+                    },
+                ];
+                let rc = (api.mpv_render_context_create)(
+                    &mut render_ctx,
+                    init.mpv.0,
+                    params.as_mut_ptr(),
+                );
+                saved.restore(gl);
+                while gl.get_error() != glow::NO_ERROR {}
+
+                if rc < 0 || render_ctx.is_null() {
+                    Err(format!(
+                        "mpv_render_context_create 失败: {}",
+                        api.error_string(rc)
+                    ))
+                } else {
+                    let cb_raw = Arc::into_raw(Arc::clone(self)) as *mut c_void;
+                    (api.mpv_render_context_set_update_callback)(
+                        render_ctx,
+                        Some(on_mpv_render_update),
+                        cb_raw,
+                    );
+                    Ok((SendMpvRenderCtx(render_ctx), SendVoidPtr(cb_raw)))
+                }
+            };
+
+            let mut deferred_cancel_td: Option<PendingRenderTeardown> = None;
+            {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                guard.in_flight_init_session = None;
+                let was_cancelled = guard.cancelled_inits.remove(&init.session_id);
+                if was_cancelled {
+                    match init_res {
+                        Ok((rc, cb_ptr)) => {
+                            deferred_cancel_td = Some(PendingRenderTeardown {
+                                _session_id: init.session_id,
+                                api: Arc::clone(&api),
+                                render_ctx: Some(rc),
+                                mpv: init.mpv,
+                                cb_ctx_ptr: Some(cb_ptr),
+                                stop_flag: init.stop_flag,
+                                event_thread: init.event_thread,
+                                cmd_thread: init.cmd_thread,
+                            });
+                        }
+                        Err(_) => {
+                            deferred_cancel_td = Some(PendingRenderTeardown {
+                                _session_id: init.session_id,
+                                api: Arc::clone(&api),
+                                render_ctx: None,
+                                mpv: init.mpv,
+                                cb_ctx_ptr: None,
+                                stop_flag: init.stop_flag,
+                                event_thread: init.event_thread,
+                                cmd_thread: init.cmd_thread,
+                            });
+                        }
+                    }
+                } else {
+                    match init_res {
+                        Ok((rc, cb_ptr)) => {
+                            if let Some(prev) = guard.active_session.take() {
+                                send_mpv_quit_async(&prev.api, prev.mpv.0);
+                                prev.stop_flag.store(true, Ordering::SeqCst);
+                                if !prev.mpv.0.is_null() {
+                                    unsafe {
+                                        (prev.api.mpv_wakeup)(prev.mpv.0);
+                                    }
+                                }
+                                guard.pending_teardowns.push_back(PendingRenderTeardown {
+                                    _session_id: prev.session_id,
+                                    api: prev.api,
+                                    render_ctx: Some(prev.render_ctx),
+                                    mpv: prev.mpv,
+                                    cb_ctx_ptr: Some(prev.cb_ctx_ptr),
+                                    stop_flag: prev.stop_flag,
+                                    event_thread: prev.event_thread,
+                                    cmd_thread: prev.cmd_thread,
+                                });
+                            }
+                            guard.active_session = Some(ActiveRenderSession {
+                                session_id: init.session_id,
+                                api,
+                                render_ctx: rc,
+                                mpv: init.mpv,
+                                cb_ctx_ptr: cb_ptr,
+                                stop_flag: init.stop_flag,
+                                event_thread: init.event_thread,
+                                cmd_thread: init.cmd_thread,
+                            });
+                            self.libmpv_active.store(true, Ordering::Release);
+                            let _ = init.ready_tx.send(Ok(()));
+                        }
+                        Err(err) => {
+                            deferred_cancel_td = Some(PendingRenderTeardown {
+                                _session_id: init.session_id,
+                                api: Arc::clone(&api),
+                                render_ctx: None,
+                                mpv: init.mpv,
+                                cb_ctx_ptr: None,
+                                stop_flag: init.stop_flag,
+                                event_thread: init.event_thread,
+                                cmd_thread: init.cmd_thread,
+                            });
+                            let _ = init.ready_tx.send(Err(err));
+                        }
+                    }
+                }
+            }
+            if let Some(td) = deferred_cancel_td {
+                execute_teardown_on_gl_thread(td);
+            }
+        }
+
+        // 3. If no active session and no pending init remain, release MpvVideoSurface GL FBO/tex.
+        let surface_to_drop = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.active_session.is_none()
+                && guard.pending_init.is_none()
+                && guard.pending_teardowns.is_empty()
+            {
+                self.libmpv_active.store(false, Ordering::Release);
+                guard.surface.take()
+            } else {
+                None
+            }
+        };
+        if let Some(surf) = surface_to_drop {
+            unsafe {
+                surf.destroy(gl);
+            }
+        }
+    }
+
+    pub fn render_gl_frame(
+        &self,
+        gl: &glow::Context,
+        rect_phys: [i32; 4],
+        target_fbo: Option<glow::NativeFramebuffer>,
+    ) {
+        let dst_x0 = rect_phys[0];
+        let dst_y0 = rect_phys[1];
+        let phys_w = rect_phys[2];
+        let phys_h = rect_phys[3];
+        if phys_w <= 0 || phys_h <= 0 {
+            return;
+        }
+
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let RenderBridgeState {
+            ref active_session,
+            ref mut surface,
+            ..
+        } = *guard;
+        let Some(ref session) = *active_session else {
+            return;
+        };
+
+        unsafe {
+            let resized = if let Some(ref mut surf) = *surface {
+                surf.ensure_size(gl, phys_w, phys_h)
+            } else {
+                match MpvVideoSurface::create(gl, phys_w, phys_h) {
+                    Ok(s) => {
+                        *surface = Some(s);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("[kino][mpv] create MpvVideoSurface failed: {e}");
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                        return;
+                    }
+                }
+            };
+            let Some(ref mut surf) = *surface else {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                return;
+            };
+
+            let flags = (session.api.mpv_render_context_update)(session.render_ctx.0);
+            let should_render =
+                (flags & MPV_RENDER_UPDATE_FRAME) != 0 || resized || !surf.has_rendered_frame;
+
+            if should_render {
+                let mut fbo_param = mpv_opengl_fbo {
+                    fbo: surf.fbo.0.get() as c_int,
+                    w: phys_w,
+                    h: phys_h,
+                    internal_format: glow::RGBA8 as c_int,
+                };
+                let mut flip_y: c_int = 1;
+                let mut block_target_time: c_int = 0;
+                let mut params = [
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_OPENGL_FBO,
+                        data: &mut fbo_param as *mut _ as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_FLIP_Y,
+                        data: &mut flip_y as *mut _ as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                        data: &mut block_target_time as *mut _ as *mut c_void,
+                    },
+                    mpv_render_param {
+                        type_: MPV_RENDER_PARAM_INVALID,
+                        data: ptr::null_mut(),
+                    },
+                ];
+                let rc = (session.api.mpv_render_context_render)(
+                    session.render_ctx.0,
+                    params.as_mut_ptr(),
+                );
+                if rc >= 0 {
+                    surf.has_rendered_frame = true;
+                }
+            }
+
+            if surf.has_rendered_frame {
+                // Fast zero-query blit: `egui_glow::Painter::paint_primitives` calls
+                // `prepare_painting` right after this callback returns, so we avoid all
+                // synchronous `glGet*` and `glGetError()` pipeline stalls on every frame.
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(surf.fbo));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    phys_w,
+                    phys_h,
+                    dst_x0,
+                    dst_y0,
+                    dst_x0 + phys_w,
+                    dst_y0 + phys_h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+            }
+
+            // Restore only the non-`prepare_painting` GL state cleanly with zero `glGet*` queries.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+            if should_render {
+                (session.api.mpv_render_context_report_swap)(session.render_ctx.0);
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                gl.enable(glow::DITHER);
+            }
+        }
+    }
+
+    pub fn destroy_gl_resources(&self, gl: &glow::Context) {
+        self.libmpv_active.store(false, Ordering::Release);
+        let (pending_init, queued_tds, surf) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let pi = guard.pending_init.take();
+            guard.cancelled_inits.clear();
+            let active_td = guard.active_session.take().map(|s| PendingRenderTeardown {
+                _session_id: s.session_id,
+                api: s.api,
+                render_ctx: Some(s.render_ctx),
+                mpv: s.mpv,
+                cb_ctx_ptr: Some(s.cb_ctx_ptr),
+                stop_flag: s.stop_flag,
+                event_thread: s.event_thread,
+                cmd_thread: s.cmd_thread,
+            });
+            let mut tds: Vec<PendingRenderTeardown> = guard.pending_teardowns.drain(..).collect();
+            if let Some(a) = active_td {
+                tds.insert(0, a);
+            }
+            (pi, tds, guard.surface.take())
+        };
+
+        if let Some(init) = pending_init {
+            let _ = init
+                .ready_tx
+                .send(Err("应用正在退出，中止 libmpv 初始化".to_string()));
+            execute_teardown_on_gl_thread(PendingRenderTeardown {
+                _session_id: init.session_id,
+                api: init.api,
+                render_ctx: None,
+                mpv: init.mpv,
+                cb_ctx_ptr: None,
+                stop_flag: init.stop_flag,
+                event_thread: init.event_thread,
+                cmd_thread: init.cmd_thread,
+            });
+        }
+        for td in queued_tds {
+            execute_teardown_on_gl_thread(td);
+        }
+        if let Some(s) = surf {
+            unsafe {
+                s.destroy(gl);
+            }
+        }
+    }
+}
+
+struct ActiveExternalMpv {
     child: Child,
     ipc_tx: mpsc::UnboundedSender<String>,
     video_host: Option<VideoHost>,
@@ -244,10 +1161,24 @@ struct ActiveMpv {
     _job_handle: isize,
 }
 
+struct ActiveLibmpv {
+    session_id: u64,
+    api: Arc<LibmpvApi>,
+    mpv: SendMpvHandle,
+    cmd_tx: std_mpsc::Sender<Value>,
+}
+
+enum ActiveBackend {
+    External(ActiveExternalMpv),
+    InProcess(ActiveLibmpv),
+}
+
 pub struct MpvEngine {
-    active: Mutex<Option<ActiveMpv>>,
+    active: Mutex<Option<ActiveBackend>>,
     state: Arc<Mutex<MpvStateSnapshot>>,
     launch_lock: tokio::sync::Mutex<()>,
+    render_bridge: Arc<MpvRenderBridge>,
+    active_session_id: Arc<AtomicU64>,
 }
 
 impl Default for MpvEngine {
@@ -256,6 +1187,8 @@ impl Default for MpvEngine {
             active: Mutex::new(None),
             state: Arc::new(Mutex::new(MpvStateSnapshot::default())),
             launch_lock: tokio::sync::Mutex::new(()),
+            render_bridge: Arc::new(MpvRenderBridge::default()),
+            active_session_id: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -363,6 +1296,9 @@ pub fn resolve_clean_sub_font_in_dirs(
             "stxihei" | "华文细黑" => ("STXihei".to_string(), None),
             "youyuan" | "幼圆" => ("YouYuan".to_string(), None),
             "kaiti" | "楷体" => ("KaiTi".to_string(), None),
+            "misans medium" => ("MiSans Medium".to_string(), None),
+            "misans demibold" => ("MiSans Demibold".to_string(), None),
+            "misans" | "小米兰亭" => ("MiSans".to_string(), None),
             "noto sans sc medium" => ("Noto Sans SC Medium".to_string(), None),
             _ => (trimmed, None),
         };
@@ -387,6 +1323,16 @@ pub fn resolve_clean_sub_font_in_dirs(
                 || font_dirs.iter().any(|d| d.join(c).is_file())
         })
     };
+
+    if has_any(&["MiSans-Medium.ttf", "MiSans-Medium.otf"]) {
+        return ("MiSans Medium".to_string(), None);
+    }
+
+    if has_any(&["MiSans-Regular.ttf", "MiSans-Regular.otf"])
+        && !has_any(&["MiSansVF.ttf", "MiSans-VF.ttf"])
+    {
+        return ("MiSans".to_string(), None);
+    }
 
     if has_any(&[
         "Noto Sans SC Medium (TrueType).otf",
@@ -1013,18 +1959,90 @@ impl MpvEngine {
         candidates.into_iter().find(|p| p.is_dir())
     }
 
+    pub fn set_egui_ctx(&self, ctx: egui::Context) {
+        self.render_bridge.set_egui_ctx(ctx);
+    }
+
+    pub fn render_bridge(&self) -> Arc<MpvRenderBridge> {
+        Arc::clone(&self.render_bridge)
+    }
+
+    pub fn has_pending_render_work(&self) -> bool {
+        self.render_bridge.has_pending_render_work()
+    }
+
+    pub fn is_inprocess_libmpv_active(&self) -> bool {
+        self.render_bridge.is_inprocess_libmpv_active()
+    }
+
+    pub fn can_use_inprocess_libmpv(&self) -> bool {
+        self.render_bridge.can_use_inprocess_libmpv()
+    }
+
+    pub fn backend_kind(&self) -> MpvBackendKind {
+        self.render_bridge.backend_kind()
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        self.render_bridge.backend_label()
+    }
+
+    pub fn process_gl_render_work(&self, gl: &glow::Context, egui_ctx: &egui::Context) {
+        self.render_bridge.process_gl_render_work(gl, egui_ctx);
+    }
+
+    pub fn render_gl_frame(
+        &self,
+        gl: &glow::Context,
+        rect_phys: [i32; 4],
+        target_fbo: Option<glow::NativeFramebuffer>,
+    ) {
+        self.render_bridge
+            .render_gl_frame(gl, rect_phys, target_fbo);
+    }
+
+    pub fn destroy_gl_resources(&self, gl: &glow::Context) {
+        self.active_session_id.store(0, Ordering::SeqCst);
+        let mut active_guard = self.active.lock().unwrap();
+        if let Some(backend) = active_guard.take() {
+            match backend {
+                ActiveBackend::InProcess(inst) => {
+                    send_mpv_quit_async(&inst.api, inst.mpv.0);
+                    drop(inst);
+                }
+                ActiveBackend::External(mut inst) => {
+                    let _ = inst.ipc_tx.send(r#"{"command":["quit"]}"#.to_string());
+                    let _ = inst.child.kill();
+                    let _ = inst.child.wait();
+                    #[cfg(windows)]
+                    close_job_handle(inst._job_handle);
+                    drop(inst.video_host);
+                }
+            }
+        }
+        // Keep `self.active` locked across bridge teardown so a concurrent `stop_with_bus`
+        // cannot observe `self.active == None` and race with `destroy_gl_resources`.
+        self.render_bridge.destroy_gl_resources(gl);
+        if let Ok(mut st) = self.state.lock() {
+            *st = MpvStateSnapshot::default();
+        }
+    }
+
     pub fn active_video_hwnd(&self) -> Option<isize> {
         let guard = self.active.lock().ok()?;
-        let inst = guard.as_ref()?;
-        inst.video_host
-            .as_ref()
-            .map(VideoHost::hwnd)
-            .or(inst.explicit_video_hwnd)
+        match guard.as_ref()? {
+            ActiveBackend::External(inst) => inst
+                .video_host
+                .as_ref()
+                .map(VideoHost::hwnd)
+                .or(inst.explicit_video_hwnd),
+            ActiveBackend::InProcess(_) => None,
+        }
     }
 
     pub fn sync_video_host(&self) {
         if let Ok(guard) = self.active.lock() {
-            if let Some(ref inst) = *guard {
+            if let Some(ActiveBackend::External(ref inst)) = *guard {
                 if let Some(ref vh) = inst.video_host {
                     video_host::resize_to_parent(vh.main_hwnd(), vh.hwnd());
                 }
@@ -1041,19 +2059,35 @@ impl MpvEngine {
         event_bus: Option<&CoreEventBus>,
         event_sink: Option<&MpvEventCallback>,
     ) {
-        let prev = {
-            let mut guard = self.active.lock().unwrap();
-            guard.take()
-        };
-        if let Some(mut inst) = prev {
-            let _ = inst.ipc_tx.send(r#"{"command":["quit"]}"#.to_string());
-            let _ = inst.child.kill();
-            let _ = inst.child.wait();
-            #[cfg(windows)]
-            close_job_handle(inst._job_handle);
-            // Drop VideoHost AFTER mpv.exe exits so D3D11 swapchain releases cleanly
-            // before DestroyWindow(video_hwnd) and WS_CLIPCHILDREN restoration.
-            drop(inst.video_host);
+        self.active_session_id.store(0, Ordering::SeqCst);
+        let mut active_guard = self.active.lock().unwrap();
+        if let Some(backend) = active_guard.take() {
+            match backend {
+                ActiveBackend::External(mut inst) => {
+                    drop(active_guard);
+                    let _ = inst.ipc_tx.send(r#"{"command":["quit"]}"#.to_string());
+                    let _ = inst.child.kill();
+                    let _ = inst.child.wait();
+                    #[cfg(windows)]
+                    close_job_handle(inst._job_handle);
+                    // Drop VideoHost AFTER mpv.exe exits so D3D11 swapchain releases cleanly
+                    // before DestroyWindow(video_hwnd) and WS_CLIPCHILDREN restoration.
+                    drop(inst.video_host);
+                }
+                ActiveBackend::InProcess(inst) => {
+                    // Send `quit` directly via `mpv_command_async` BEFORE setting `stop_flag = true`
+                    // so `cmd_thread` exiting early can never strand `mpv` playing.
+                    send_mpv_quit_async(&inst.api, inst.mpv.0);
+                    drop(inst.cmd_tx);
+                    // Keep `self.active` locked across `enqueue_teardown_by_session` to serialize
+                    // cleanly against `MpvEngine::destroy_gl_resources` (no lock-order inversion).
+                    self.render_bridge
+                        .enqueue_teardown_by_session(inst.session_id);
+                    drop(active_guard);
+                }
+            }
+        } else {
+            drop(active_guard);
         }
         if let Ok(mut st) = self.state.lock() {
             *st = MpvStateSnapshot::default();
@@ -1066,19 +2100,31 @@ impl MpvEngine {
         }
     }
 
+    fn dispatch_json_command(backend: &ActiveBackend, cmd_json: &Value) -> Result<(), String> {
+        match backend {
+            ActiveBackend::External(inst) => {
+                let line = serde_json::to_string(cmd_json)
+                    .map_err(|e| redact_sensitive(&format!("序列化指令失败: {e}")))?;
+                inst.ipc_tx
+                    .send(line)
+                    .map_err(|_| "MPV IPC 通道已断开".to_string())
+            }
+            ActiveBackend::InProcess(inst) => inst
+                .cmd_tx
+                .send(cmd_json.clone())
+                .map_err(|_| "libmpv 指令通道已断开".to_string()),
+        }
+    }
+
     pub fn send_raw_command(&self, cmd_json: Value) -> Result<(), String> {
         let guard = self
             .active
             .lock()
             .map_err(|_| "播放器状态锁异常".to_string())?;
-        let Some(ref inst) = *guard else {
+        let Some(ref backend) = *guard else {
             return Err("播放器当前未在运行".to_string());
         };
-        let line = serde_json::to_string(&cmd_json)
-            .map_err(|e| redact_sensitive(&format!("序列化指令失败: {e}")))?;
-        inst.ipc_tx
-            .send(line)
-            .map_err(|_| "MPV IPC 通道已断开".to_string())
+        Self::dispatch_json_command(backend, &cmd_json)
     }
 
     pub fn get_state(&self) -> MpvStateSnapshot {
@@ -1287,7 +2333,7 @@ impl MpvEngine {
             .active
             .lock()
             .map_err(|_| "播放器状态锁异常".to_string())?;
-        let Some(ref inst) = *active_guard else {
+        let Some(ref backend) = *active_guard else {
             return Err("播放器当前未在运行".to_string());
         };
         let mut st = self
@@ -1310,11 +2356,7 @@ impl MpvEngine {
             json!({ "command": ["set_property", "secondary-sub-visibility", true] }),
         ];
         for cmd in &cmds {
-            let line = serde_json::to_string(cmd)
-                .map_err(|e| redact_sensitive(&format!("序列化互换字幕指令失败: {e}")))?;
-            inst.ipc_tx
-                .send(line)
-                .map_err(|_| "MPV IPC 通道已断开".to_string())?;
+            Self::dispatch_json_command(backend, cmd)?;
         }
 
         st.primary_sid = Some(sec_id);
@@ -1421,13 +2463,9 @@ impl MpvEngine {
                 .active
                 .lock()
                 .map_err(|_| "播放器状态锁异常".to_string())?;
-            if let Some(ref inst) = *guard {
+            if let Some(ref backend) = *guard {
                 for cmd in &cmds {
-                    let line = serde_json::to_string(cmd)
-                        .map_err(|e| redact_sensitive(&format!("序列化字幕样式指令失败: {e}")))?;
-                    inst.ipc_tx
-                        .send(line)
-                        .map_err(|_| "MPV IPC 通道已断开".to_string())?;
+                    Self::dispatch_json_command(backend, cmd)?;
                 }
                 true
             } else {
@@ -1596,7 +2634,16 @@ impl MpvEngine {
             }
         }
 
-        let mpv_bin = Self::find_mpv_binary()?;
+        let mpv_bin = match Self::find_mpv_binary() {
+            Ok(p) => p,
+            Err(e) => {
+                if req.embedded && self.can_use_inprocess_libmpv() {
+                    PathBuf::new()
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let shaders_dir = Self::find_shaders_dir();
 
         if req.embedded && parent_hwnd.is_none() && video_hwnd.is_none() {
@@ -1620,34 +2667,12 @@ impl MpvEngine {
         .await
     }
 
-    pub async fn start_and_play_with_context(
-        &self,
-        ctx: MpvLaunchContext,
+    fn build_prepared_options(
+        shaders_dir: Option<&Path>,
         profile: Option<&ServerProfile>,
         settings: &PlayerSettings,
-        req: MpvPlayRequest,
-    ) -> Result<(), String> {
-        let _launch_guard = self.launch_lock.lock().await;
-        self.stop_with_bus(ctx.event_bus.as_ref(), ctx.event_sink.as_ref());
-
-        let (owned_video_host, resolved_wid): (Option<VideoHost>, Option<isize>) =
-            if req.embedded && !ctx.headless {
-                if let Some(vh_hwnd) = ctx.video_hwnd.filter(|&h| h != 0) {
-                    (None, Some(vh_hwnd))
-                } else if let Some(main_hwnd) = ctx.parent_hwnd.filter(|&h| h != 0) {
-                    let vh = VideoHost::create(main_hwnd)?;
-                    let vh_hwnd = vh.hwnd();
-                    (Some(vh), Some(vh_hwnd))
-                } else {
-                    return Err("嵌入式播放缺少有效 Win32 窗口句柄".to_string());
-                }
-            } else {
-                (None, ctx.video_hwnd)
-            };
-
-        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(r"\\.\pipe\nerv-emby-mpv-{}-{seq}", std::process::id());
-
+        req: &MpvPlayRequest,
+    ) -> PreparedPlayOptions {
         let tone_mapping = req
             .tone_mapping
             .as_deref()
@@ -1744,6 +2769,737 @@ impl MpvEngine {
             settings.hwdec.trim()
         };
 
+        let mut options: Vec<(String, String)> = Vec::new();
+        if req.loop_file {
+            options.push(("loop-file".into(), "inf".into()));
+        }
+        options.push(("hwdec".into(), hwdec_val.into()));
+        options.push(("cache".into(), "yes".into()));
+
+        if disk_cache_enabled {
+            let config_dir = ConfigStore::resolve_config_dir();
+            let managed_cache = resolve_managed_cache_dir(&config_dir, disk_cache_dir_raw);
+            if ensure_managed_cache_dir(&managed_cache).is_ok() {
+                prune_disk_cache_to_quota(&managed_cache, disk_cache_max_mb);
+                options.push(("cache-on-disk".into(), "yes".into()));
+                options.push((
+                    "demuxer-cache-dir".into(),
+                    normalize_shader_path(&managed_cache),
+                ));
+                options.push((
+                    "demuxer-max-bytes".into(),
+                    format!("{disk_cache_max_mb}MiB"),
+                ));
+            } else {
+                options.push((
+                    "demuxer-max-bytes".into(),
+                    format!("{}MiB", settings.cache_mb.clamp(64, 1024)),
+                ));
+            }
+        } else {
+            options.push((
+                "demuxer-max-bytes".into(),
+                format!("{}MiB", settings.cache_mb.clamp(64, 1024)),
+            ));
+        }
+
+        options.extend([
+            ("demuxer-max-back-bytes".into(), "100MiB".into()),
+            ("cache-secs".into(), "60".into()),
+            ("sub-auto".into(), "fuzzy".into()),
+            ("sub-ass".into(), "yes".into()),
+            ("sub-ass-override".into(), mpv_sub_ass_override),
+            ("blend-subtitles".into(), "no".into()),
+            (
+                "slang".into(),
+                "chs,chi,zho,zh,zh-CN,zh-Hans,sc,cht,zh-TW,zh-Hant,tc,en,eng".into(),
+            ),
+            ("alang".into(), "jpn,ja,chi,zho,zh,eng,en".into()),
+            ("screenshot-format".into(), "png".into()),
+            ("tone-mapping".into(), tone_mapping.into()),
+            ("hdr-compute-peak".into(), "yes".into()),
+            ("brightness".into(), brightness.to_string()),
+            ("contrast".into(), contrast.to_string()),
+            ("saturation".into(), saturation.to_string()),
+            ("gamma".into(), gamma.to_string()),
+            ("video-aspect-override".into(), aspect_override.into()),
+            ("panscan".into(), panscan.into()),
+            ("video-zoom".into(), format!("{video_zoom:.3}")),
+            ("video-rotate".into(), video_rotate.to_string()),
+            ("sub-font".into(), resolved_sub_font.clone()),
+            (
+                "sub-bold".into(),
+                if effective_sub_bold { "yes" } else { "no" }.into(),
+            ),
+            ("sub-border-size".into(), format!("{sub_border_size:.2}")),
+            (
+                "sub-shadow-offset".into(),
+                format!("{sub_shadow_offset:.2}"),
+            ),
+            ("sub-font-size".into(), sub_font_size.to_string()),
+            ("sub-pos".into(), sub_pos.to_string()),
+            (
+                "secondary-sub-ass-override".into(),
+                sec_sub_ass_override.clone(),
+            ),
+            (
+                "secondary-sub-scale".into(),
+                format!("{sec_sub_scale:.3}"),
+            ),
+            ("secondary-sub-pos".into(), sec_sub_pos.to_string()),
+            (
+                "secondary-sub-visibility".into(),
+                if sec_sub_vis { "yes" } else { "no" }.into(),
+            ),
+            (
+                "secondary-sub-delay".into(),
+                format!("{sec_sub_delay:.3}"),
+            ),
+            (
+                "volume".into(),
+                format!("{}", settings.default_volume.clamp(0.0, 150.0)),
+            ),
+            (
+                "speed".into(),
+                format!("{}", settings.default_speed.clamp(0.25, 4.0)),
+            ),
+            ("force-media-title".into(), req.title.clone()),
+        ]);
+
+        if let Some(ref audio_spec) = req.audio_selection {
+            if audio_spec.mode == "embedded" {
+                if let Some(ord) = audio_spec.ordinal {
+                    if ord >= 1 {
+                        options.push(("aid".into(), ord.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(ref pri_spec) = req.primary_sub_selection {
+            match pri_spec.mode.as_str() {
+                "none" => options.push(("sid".into(), "no".into())),
+                "embedded" => {
+                    if let Some(ord) = pri_spec.ordinal {
+                        if ord >= 1 {
+                            options.push(("sid".into(), ord.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sec_is_dup = match (&req.primary_sub_selection, &req.secondary_sub_selection) {
+            (Some(p), Some(s)) => selections_match(p, s),
+            _ => false,
+        };
+        if sec_is_dup {
+            options.push(("secondary-sid".into(), "no".into()));
+        } else if let Some(ref sec_spec) = req.secondary_sub_selection {
+            if sec_spec.mode == "embedded" {
+                if let Some(ord) = sec_spec.ordinal {
+                    if ord >= 1 {
+                        options.push(("secondary-sid".into(), ord.to_string()));
+                    }
+                } else {
+                    options.push(("secondary-sid".into(), "no".into()));
+                }
+            } else {
+                options.push(("secondary-sid".into(), "no".into()));
+            }
+        } else {
+            options.push(("secondary-sid".into(), "no".into()));
+        }
+
+        let anime4k_preset = req
+            .anime4k_preset
+            .as_deref()
+            .unwrap_or(settings.anime4k_preset.as_str());
+        if !anime4k_preset.is_empty() && anime4k_preset != "off" {
+            if let Some(dir) = shaders_dir {
+                if let Ok(paths) = shader_paths_for_preset(dir, anime4k_preset) {
+                    if !paths.is_empty() {
+                        let sep = if cfg!(windows) { ";" } else { ":" };
+                        options.push(("glsl-shaders".into(), paths.join(sep)));
+                    }
+                }
+            }
+        }
+
+        if settings.hdr_passthrough {
+            options.push(("target-colorspace-hint".into(), "yes".into()));
+        }
+        if settings.deband {
+            options.push(("deband".into(), "yes".into()));
+        }
+
+        if let Some(ref bd_dev) = req.bluray_device {
+            let trimmed = bd_dev.trim();
+            if !trimmed.is_empty() {
+                options.push(("bluray-device".into(), trimmed.into()));
+            }
+        }
+
+        let is_local_stream_proxy =
+            req.url.starts_with("http://127.0.0.1:") && req.url.contains("/stream/");
+        let is_http_target = req.url.to_ascii_lowercase().starts_with("http://")
+            || req.url.to_ascii_lowercase().starts_with("https://");
+
+        if let Some(p) = profile {
+            if !is_local_stream_proxy && is_http_target {
+                let ua = if p.user_agent.trim().is_empty() {
+                    format!("{}/{}", p.client_name, p.client_version)
+                } else {
+                    p.user_agent.trim().to_string()
+                };
+                options.push(("user-agent".into(), ua));
+
+                if !req.resolved_headers_stripped {
+                    let mut hdr_fields = Vec::new();
+                    let auth = build_emby_auth_value(p);
+                    hdr_fields.push(format!("X-Emby-Authorization: {auth}"));
+                    if !p.access_token.is_empty() {
+                        hdr_fields.push(format!("X-Emby-Token: {}", p.access_token));
+                    }
+                    if !hdr_fields.is_empty() {
+                        options.push(("http-header-fields".into(), hdr_fields.join(",")));
+                    }
+                }
+                if !p.proxy_url.trim().is_empty() {
+                    options.push(("http-proxy".into(), p.proxy_url.trim().into()));
+                }
+                if p.allow_invalid_certs {
+                    options.push(("tls-verify".into(), "no".into()));
+                }
+            }
+        }
+
+        if req.start_seconds > 1.0 {
+            options.push(("start".into(), format!("{:.1}", req.start_seconds)));
+        }
+
+        let mut ext_subs = req.external_subtitles.clone();
+        for maybe_spec in [&req.primary_sub_selection, &req.secondary_sub_selection] {
+            if let Some(spec) = maybe_spec {
+                if spec.mode == "external" {
+                    if let Some(ref u) = spec.url {
+                        let clean_u = u.trim();
+                        if !clean_u.is_empty() {
+                            let norm_u = normalize_track_path(clean_u);
+                            if !ext_subs
+                                .iter()
+                                .any(|s| normalize_track_path(&s.url) == norm_u)
+                            {
+                                ext_subs.push(ExternalSubtitleSpec {
+                                    index: spec
+                                        .emby_stream_index
+                                        .unwrap_or(9000 + ext_subs.len() as i64),
+                                    language: spec.language.clone().unwrap_or_default(),
+                                    display_title: spec
+                                        .title
+                                        .clone()
+                                        .unwrap_or_else(|| "外挂字幕".to_string()),
+                                    codec: "srt".to_string(),
+                                    url: clean_u.to_string(),
+                                    is_default: false,
+                                    is_forced: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pending_primary_sub = req
+            .primary_sub_selection
+            .clone()
+            .filter(|s| s.mode != "auto");
+        let pending_secondary_sub = if sec_is_dup {
+            Some(TrackSelectionSpec {
+                mode: "none".to_string(),
+                ..Default::default()
+            })
+        } else {
+            req.secondary_sub_selection
+                .clone()
+                .filter(|s| s.mode != "auto")
+        };
+
+        PreparedPlayOptions {
+            options,
+            sub_ass_style_overrides,
+            resolved_sub_font,
+            norm_sub_ass_override,
+            sec_sub_pos,
+            sec_sub_vis,
+            sec_sub_delay,
+            sec_sub_scale,
+            sec_sub_ass_override,
+            ext_subs,
+            pending_primary_sub,
+            pending_secondary_sub,
+        }
+    }
+
+    pub async fn start_and_play_with_context(
+        &self,
+        ctx: MpvLaunchContext,
+        profile: Option<&ServerProfile>,
+        settings: &PlayerSettings,
+        req: MpvPlayRequest,
+    ) -> Result<(), String> {
+        let _launch_guard = self.launch_lock.lock().await;
+        self.stop_with_bus(ctx.event_bus.as_ref(), ctx.event_sink.as_ref());
+
+        let prep = Self::build_prepared_options(
+            ctx.shaders_dir.as_deref(),
+            profile,
+            settings,
+            &req,
+        );
+
+        if req.embedded && !ctx.headless && self.can_use_inprocess_libmpv() {
+            match self
+                .start_inprocess_libmpv(&ctx, settings, &req, &prep)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(reason) => {
+                    eprintln!("[kino][mpv] fallback to external mpv.exe: {reason}");
+                }
+            }
+        }
+
+        self.start_external_mpv(&ctx, settings, &req, prep).await
+    }
+
+    async fn start_inprocess_libmpv(
+        &self,
+        ctx: &MpvLaunchContext,
+        settings: &PlayerSettings,
+        req: &MpvPlayRequest,
+        prep: &PreparedPlayOptions,
+    ) -> Result<(), String> {
+        let api = LibmpvApi::load()?;
+        let mpv_ptr = unsafe { (api.mpv_create)() };
+        if mpv_ptr.is_null() {
+            return Err("mpv_create 返回空句柄".to_string());
+        }
+        let mpv = SendMpvHandle(mpv_ptr);
+
+        let set_opt = |name: &str, val: &str| -> Result<(), String> {
+            let c_name = CString::new(name).map_err(|e| e.to_string())?;
+            let c_val = CString::new(val).map_err(|e| e.to_string())?;
+            let rc = unsafe { (api.mpv_set_option_string)(mpv.0, c_name.as_ptr(), c_val.as_ptr()) };
+            if rc < 0 {
+                return Err(format!(
+                    "mpv_set_option_string({name}) 失败: {}",
+                    api.error_string(rc)
+                ));
+            }
+            Ok(())
+        };
+
+        let pre_init = || -> Result<(), String> {
+            set_opt("vo", "libmpv")?;
+            set_opt("terminal", "no")?;
+            set_opt("config", "no")?;
+            set_opt("idle", "yes")?;
+            set_opt("keep-open", "yes")?;
+            set_opt("osc", "no")?;
+            set_opt("osd-level", "0")?;
+            set_opt("input-default-bindings", "no")?;
+            set_opt("input-vo-keyboard", "no")?;
+            set_opt("cursor-autohide", "no")?;
+            set_opt("video-timing-offset", "0")?;
+            for (k, v) in &prep.options {
+                if let Err(e) = set_opt(k, v) {
+                    if k == "hwdec" || k == "glsl-shaders" || k == "tone-mapping" {
+                        eprintln!("[kino][mpv] non-fatal option warning: {e}");
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+            if !prep.sub_ass_style_overrides.is_empty() {
+                let c_name = CString::new("sub-ass-style-overrides").map_err(|e| e.to_string())?;
+                let mut owned = OwnedMpvNode::from_string_array(&prep.sub_ass_style_overrides);
+                let rc = unsafe {
+                    (api.mpv_set_property)(
+                        mpv.0,
+                        c_name.as_ptr(),
+                        MPV_FORMAT_NODE,
+                        owned.as_node_mut_ptr() as *mut c_void,
+                    )
+                };
+                if rc < 0 {
+                    eprintln!(
+                        "[kino][mpv] sub-ass-style-overrides pre-init warning: {}",
+                        api.error_string(rc)
+                    );
+                }
+            }
+            let rc = unsafe { (api.mpv_initialize)(mpv.0) };
+            if rc < 0 {
+                return Err(format!("mpv_initialize 失败: {}", api.error_string(rc)));
+            }
+            Ok(())
+        };
+
+        if let Err(e) = pre_init() {
+            unsafe {
+                (api.mpv_terminate_destroy)(mpv.0);
+            }
+            return Err(e);
+        }
+
+        for (i, prop) in OBSERVED_PROPERTIES.iter().enumerate() {
+            if let Ok(c_prop) = CString::new(*prop) {
+                unsafe {
+                    (api.mpv_observe_property)(
+                        mpv.0,
+                        (i + 1) as u64,
+                        c_prop.as_ptr(),
+                        MPV_FORMAT_NODE,
+                    );
+                }
+            }
+        }
+
+        let session_id = SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
+        self.active_session_id.store(session_id, Ordering::SeqCst);
+        let state_arc = self.state.clone();
+        if let Ok(mut st) = state_arc.lock() {
+            *st = MpvStateSnapshot {
+                running: true,
+                embedded: req.embedded,
+                volume: settings.default_volume,
+                speed: settings.default_speed,
+                buffering: true,
+                sub_visibility: true,
+                resolved_sub_font: prep.resolved_sub_font.clone(),
+                sub_ass_override: prep.norm_sub_ass_override.clone(),
+                secondary_sub_pos: prep.sec_sub_pos,
+                secondary_sub_visibility: prep.sec_sub_vis,
+                secondary_sub_delay: prep.sec_sub_delay,
+                secondary_sub_scale: prep.sec_sub_scale,
+                secondary_sub_ass_override: prep.sec_sub_ass_override.clone(),
+                ..MpvStateSnapshot::default()
+            };
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<Value>();
+        let cmd_api = Arc::clone(&api);
+        let cmd_mpv = SendMpvHandle(mpv.0);
+        let cmd_stop = Arc::clone(&stop_flag);
+        let cmd_thread = std::thread::Builder::new()
+            .name(format!("kino-libmpv-cmd-{session_id}"))
+            .spawn(move || {
+                let cmd_mpv = cmd_mpv;
+                while !cmd_stop.load(Ordering::Acquire) {
+                    match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(cmd_val) => {
+                            execute_libmpv_json_command(&cmd_api, cmd_mpv.0, &cmd_val, &cmd_stop);
+                        }
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|e| {
+                unsafe {
+                    (api.mpv_terminate_destroy)(mpv.0);
+                }
+                format!("创建 libmpv 指令线程失败: {e}")
+            })?;
+
+        let ev_api = Arc::clone(&api);
+        let ev_mpv = SendMpvHandle(mpv.0);
+        let ev_stop = Arc::clone(&stop_flag);
+        let ev_cmd_tx = cmd_tx.clone();
+        let ev_state = self.state.clone();
+        let ev_active_sid = Arc::clone(&self.active_session_id);
+        let bus_clone = ctx.event_bus.clone();
+        let sink_clone = ctx.event_sink.clone();
+        let ext_subs = prep.ext_subs.clone();
+        let mut pending_primary_sub = prep.pending_primary_sub.clone();
+        let mut pending_secondary_sub = prep.pending_secondary_sub.clone();
+
+        let event_thread = match std::thread::Builder::new()
+            .name(format!("kino-libmpv-ev-{session_id}"))
+            .spawn(move || {
+                let ev_mpv = ev_mpv;
+                let emit_sink = |ev: &str, payload: Value| {
+                    if let Some(ref cb) = sink_clone {
+                        cb(ev, payload);
+                    }
+                };
+                let emit_bus = |ev: CoreEvent| {
+                    if let Some(ref bus) = bus_clone {
+                        bus.emit(ev);
+                    }
+                };
+                let send_cmd = |cmd: Value| {
+                    let _ = ev_cmd_tx.send(cmd);
+                };
+
+                let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+                let mut subs_loaded = false;
+                let mut resolved_primary_sid: Option<i64> = None;
+                let had_explicit_sub_sel =
+                    pending_primary_sub.is_some() || pending_secondary_sub.is_some();
+
+                while !ev_stop.load(Ordering::Acquire) {
+                    let ev_ptr = unsafe { (ev_api.mpv_wait_event)(ev_mpv.0, 0.25) };
+                    if ev_ptr.is_null() {
+                        continue;
+                    }
+                    let ev = unsafe { &*ev_ptr };
+                    if ev.event_id == MPV_EVENT_NONE {
+                        continue;
+                    }
+                    let mut force_emit = false;
+                    match ev.event_id {
+                        MPV_EVENT_SHUTDOWN => break,
+                        MPV_EVENT_PROPERTY_CHANGE => {
+                            if !ev.data.is_null() {
+                                let prop = unsafe { &*(ev.data as *const mpv_event_property) };
+                                if !prop.name.is_null() {
+                                    let name =
+                                        unsafe { CStr::from_ptr(prop.name).to_string_lossy() };
+                                    let data_val = unsafe { mpv_event_property_to_json(prop) };
+                                    if apply_property_change_to_snapshot(
+                                        &name,
+                                        &data_val,
+                                        &ev_state,
+                                        &mut pending_primary_sub,
+                                        &mut pending_secondary_sub,
+                                        &mut resolved_primary_sid,
+                                        &emit_bus,
+                                        &emit_sink,
+                                        &send_cmd,
+                                    ) {
+                                        force_emit = true;
+                                    }
+                                }
+                            }
+                        }
+                        MPV_EVENT_FILE_LOADED => {
+                            send_cmd(json!({ "command": ["set_property", "ab-loop-a", "no"] }));
+                            send_cmd(json!({ "command": ["set_property", "ab-loop-b", "no"] }));
+                            if let Ok(mut st) = ev_state.lock() {
+                                st.buffering = false;
+                                st.eof_reached = false;
+                                st.ab_loop_a = None;
+                                st.ab_loop_b = None;
+                                let pending_cmds = resolve_pending_subs(
+                                    &st.track_list,
+                                    &mut pending_primary_sub,
+                                    &mut pending_secondary_sub,
+                                    &mut resolved_primary_sid,
+                                );
+                                for cmd in pending_cmds {
+                                    send_cmd(cmd);
+                                }
+                            }
+                            if !subs_loaded && !ext_subs.is_empty() {
+                                subs_loaded = true;
+                                for s in &ext_subs {
+                                    let flags = if had_explicit_sub_sel {
+                                        "auto"
+                                    } else if s.is_default {
+                                        "select"
+                                    } else {
+                                        "auto"
+                                    };
+                                    send_cmd(json!({
+                                        "command": ["sub-add", s.url, flags, s.display_title, s.language]
+                                    }));
+                                }
+                            }
+                            force_emit = true;
+                            emit_bus(CoreEvent::MpvLoaded);
+                            emit_sink("mpv://loaded", json!({}));
+                        }
+                        MPV_EVENT_END_FILE => {
+                            let (reason_str, file_err) = if !ev.data.is_null() {
+                                let ef = unsafe { &*(ev.data as *const mpv_event_end_file) };
+                                let r = match ef.reason {
+                                    MPV_END_FILE_REASON_EOF => "eof",
+                                    MPV_END_FILE_REASON_STOP => "stop",
+                                    MPV_END_FILE_REASON_QUIT => "quit",
+                                    MPV_END_FILE_REASON_ERROR => "error",
+                                    MPV_END_FILE_REASON_REDIRECT => "redirect",
+                                    _ => "",
+                                };
+                                let err_str = if ef.reason == MPV_END_FILE_REASON_ERROR {
+                                    Some(ev_api.error_string(ef.error))
+                                } else {
+                                    None
+                                };
+                                (r, err_str)
+                            } else {
+                                ("", None)
+                            };
+                            emit_sink("mpv://end-file", json!({ "reason": reason_str }));
+                            if let Some(raw_err) = file_err {
+                                let clean_err = redact_sensitive(&raw_err);
+                                emit_bus(CoreEvent::MpvError(clean_err.clone()));
+                                emit_sink("mpv://error", json!({ "message": clean_err }));
+                            }
+                            force_emit = true;
+                        }
+                        _ => {}
+                    }
+
+                    if force_emit || last_emit.elapsed() >= Duration::from_millis(200) {
+                        last_emit = std::time::Instant::now();
+                        if ev_active_sid.load(Ordering::Acquire) == session_id {
+                            if let Ok(st) = ev_state.lock() {
+                                let snap = st.clone();
+                                if sink_clone.is_some() {
+                                    emit_sink("mpv://state", json!(&snap));
+                                }
+                                emit_bus(CoreEvent::MpvState(snap));
+                            }
+                        }
+                    }
+                }
+
+                if !ev_stop.load(Ordering::Acquire)
+                    && ev_active_sid.load(Ordering::Acquire) == session_id
+                {
+                    if let Ok(mut st) = ev_state.lock() {
+                        st.running = false;
+                    }
+                    emit_bus(CoreEvent::MpvStopped);
+                    emit_sink("mpv://stopped", json!({ "ok": true }));
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = cmd_thread.join();
+                unsafe {
+                    (api.mpv_terminate_destroy)(mpv.0);
+                }
+                return Err(format!("创建 libmpv 事件线程失败: {e}"));
+            }
+        };
+
+        let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
+        {
+            let mut guard = self
+                .render_bridge
+                .inner
+                .lock()
+                .map_err(|_| "RenderBridge 锁异常".to_string())?;
+            guard.pending_init = Some(PendingRenderInit {
+                session_id,
+                api: Arc::clone(&api),
+                mpv: SendMpvHandle(mpv.0),
+                stop_flag: Arc::clone(&stop_flag),
+                event_thread: Some(event_thread),
+                cmd_thread: Some(cmd_thread),
+                ready_tx,
+            });
+        }
+        self.render_bridge.wake_root_viewport();
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        let mut init_result: Result<(), String> =
+            Err("等待 libmpv OpenGL RenderContext 初始化超时 (2.5s)".to_string());
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(120));
+            match ready_rx.recv_timeout(wait_slice) {
+                Ok(r) => {
+                    init_result = r;
+                    break;
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    self.render_bridge.wake_root_viewport();
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    init_result = Err("libmpv RenderContext 初始化通道已断开".to_string());
+                    break;
+                }
+            }
+        }
+
+        if let Err(err) = init_result {
+            self.active_session_id.store(0, Ordering::SeqCst);
+            drop(cmd_tx);
+            self.render_bridge.enqueue_teardown_by_session(session_id);
+            if let Ok(mut st) = self.state.lock() {
+                *st = MpvStateSnapshot::default();
+            }
+            return Err(err);
+        }
+
+        {
+            let mut guard = self
+                .active
+                .lock()
+                .map_err(|_| "播放器状态锁异常".to_string())?;
+            if !self.render_bridge.is_session_active(session_id) {
+                self.active_session_id.store(0, Ordering::SeqCst);
+                if let Ok(mut st) = self.state.lock() {
+                    *st = MpvStateSnapshot::default();
+                }
+                return Err("libmpv 会话在启动完成前已被销毁".to_string());
+            }
+            *guard = Some(ActiveBackend::InProcess(ActiveLibmpv {
+                session_id,
+                api,
+                mpv,
+                cmd_tx: cmd_tx.clone(),
+            }));
+        }
+
+        cmd_tx
+            .send(json!({ "command": ["loadfile", req.url, "replace"] }))
+            .map_err(|_| "发送 libmpv 播放指令失败".to_string())?;
+
+        Ok(())
+    }
+
+    async fn start_external_mpv(
+        &self,
+        ctx: &MpvLaunchContext,
+        settings: &PlayerSettings,
+        req: &MpvPlayRequest,
+        prep: PreparedPlayOptions,
+    ) -> Result<(), String> {
+        let mpv_bin = if ctx.mpv_bin.as_os_str().is_empty() {
+            Self::find_mpv_binary()?
+        } else {
+            ctx.mpv_bin.clone()
+        };
+
+        let (owned_video_host, resolved_wid): (Option<VideoHost>, Option<isize>) =
+            if req.embedded && !ctx.headless {
+                if let Some(vh_hwnd) = ctx.video_hwnd.filter(|&h| h != 0) {
+                    (None, Some(vh_hwnd))
+                } else if let Some(main_hwnd) = ctx.parent_hwnd.filter(|&h| h != 0) {
+                    let vh = VideoHost::create(main_hwnd)?;
+                    let vh_hwnd = vh.hwnd();
+                    (Some(vh), Some(vh_hwnd))
+                } else {
+                    return Err("嵌入式播放缺少有效 Win32 窗口句柄".to_string());
+                }
+            } else {
+                (None, ctx.video_hwnd)
+            };
+
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\nerv-emby-mpv-{}-{seq}", std::process::id());
+
         let mut args: Vec<String> = vec![
             "--no-config".into(),
             "--idle=yes".into(),
@@ -1760,150 +3516,16 @@ impl MpvEngine {
             args.push("--gpu-api=d3d11".into());
         }
 
-        if req.loop_file {
-            args.push("--loop-file=inf".into());
+        for (k, v) in &prep.options {
+            args.push(format!("--{k}={v}"));
         }
-
-        args.extend([format!("--hwdec={hwdec_val}"), "--cache=yes".into()]);
-
-        if disk_cache_enabled {
-            let config_dir = ConfigStore::resolve_config_dir();
-            let managed_cache = resolve_managed_cache_dir(&config_dir, disk_cache_dir_raw);
-            if ensure_managed_cache_dir(&managed_cache).is_ok() {
-                prune_disk_cache_to_quota(&managed_cache, disk_cache_max_mb);
-                args.push("--cache-on-disk=yes".into());
-                args.push(format!(
-                    "--demuxer-cache-dir={}",
-                    normalize_shader_path(&managed_cache)
-                ));
-                args.push(format!("--demuxer-max-bytes={}MiB", disk_cache_max_mb));
-            } else {
-                args.push(format!(
-                    "--demuxer-max-bytes={}MiB",
-                    settings.cache_mb.clamp(64, 1024)
-                ));
-            }
-        } else {
-            args.push(format!(
-                "--demuxer-max-bytes={}MiB",
-                settings.cache_mb.clamp(64, 1024)
-            ));
-        }
-
-        args.extend([
-            "--demuxer-max-back-bytes=100MiB".into(),
-            "--cache-secs=60".into(),
-            "--sub-auto=fuzzy".into(),
-            "--sub-ass=yes".into(),
-            format!("--sub-ass-override={mpv_sub_ass_override}"),
-            "--blend-subtitles=no".into(),
-            "--slang=chs,chi,zho,zh,zh-CN,zh-Hans,sc,cht,zh-TW,zh-Hant,tc,en,eng".into(),
-            "--alang=jpn,ja,chi,zho,zh,eng,en".into(),
-            "--screenshot-format=png".into(),
-            format!("--tone-mapping={tone_mapping}"),
-            "--hdr-compute-peak=yes".into(),
-            format!("--brightness={brightness}"),
-            format!("--contrast={contrast}"),
-            format!("--saturation={saturation}"),
-            format!("--gamma={gamma}"),
-            format!("--video-aspect-override={aspect_override}"),
-            format!("--panscan={panscan}"),
-            format!("--video-zoom={video_zoom:.3}"),
-            format!("--video-rotate={video_rotate}"),
-            format!("--sub-font={resolved_sub_font}"),
-            format!(
-                "--sub-bold={}",
-                if effective_sub_bold { "yes" } else { "no" }
-            ),
-            format!("--sub-border-size={sub_border_size:.2}"),
-            format!("--sub-shadow-offset={sub_shadow_offset:.2}"),
-            format!("--sub-font-size={sub_font_size}"),
-            format!("--sub-pos={sub_pos}"),
-            format!("--secondary-sub-ass-override={sec_sub_ass_override}"),
-            format!("--secondary-sub-scale={sec_sub_scale:.3}"),
-            format!("--secondary-sub-pos={sec_sub_pos}"),
-            format!(
-                "--secondary-sub-visibility={}",
-                if sec_sub_vis { "yes" } else { "no" }
-            ),
-            format!("--secondary-sub-delay={sec_sub_delay:.3}"),
-            format!("--volume={}", settings.default_volume.clamp(0.0, 150.0)),
-            format!("--speed={}", settings.default_speed.clamp(0.25, 4.0)),
-            format!("--input-ipc-server={pipe_name}"),
-            format!("--force-media-title={}", req.title),
-        ]);
-        if !sub_ass_style_overrides.is_empty() {
+        if !prep.sub_ass_style_overrides.is_empty() {
             args.push(format!(
                 "--sub-ass-style-overrides={}",
-                sub_ass_style_overrides.join(",")
+                prep.sub_ass_style_overrides.join(",")
             ));
         }
-
-        if let Some(ref audio_spec) = req.audio_selection {
-            if audio_spec.mode == "embedded" {
-                if let Some(ord) = audio_spec.ordinal {
-                    if ord >= 1 {
-                        args.push(format!("--aid={ord}"));
-                    }
-                }
-            }
-        }
-        if let Some(ref pri_spec) = req.primary_sub_selection {
-            match pri_spec.mode.as_str() {
-                "none" => args.push("--sid=no".into()),
-                "embedded" => {
-                    if let Some(ord) = pri_spec.ordinal {
-                        if ord >= 1 {
-                            args.push(format!("--sid={ord}"));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let sec_is_dup = match (&req.primary_sub_selection, &req.secondary_sub_selection) {
-            (Some(p), Some(s)) => selections_match(p, s),
-            _ => false,
-        };
-        if sec_is_dup {
-            args.push("--secondary-sid=no".into());
-        } else if let Some(ref sec_spec) = req.secondary_sub_selection {
-            if sec_spec.mode == "embedded" {
-                if let Some(ord) = sec_spec.ordinal {
-                    if ord >= 1 {
-                        args.push(format!("--secondary-sid={ord}"));
-                    }
-                } else {
-                    args.push("--secondary-sid=no".into());
-                }
-            } else {
-                args.push("--secondary-sid=no".into());
-            }
-        } else {
-            args.push("--secondary-sid=no".into());
-        }
-
-        let anime4k_preset = req
-            .anime4k_preset
-            .as_deref()
-            .unwrap_or(settings.anime4k_preset.as_str());
-        if !anime4k_preset.is_empty() && anime4k_preset != "off" {
-            if let Some(ref dir) = ctx.shaders_dir {
-                if let Ok(paths) = shader_paths_for_preset(dir, anime4k_preset) {
-                    if !paths.is_empty() {
-                        let sep = if cfg!(windows) { ";" } else { ":" };
-                        args.push(format!("--glsl-shaders={}", paths.join(sep)));
-                    }
-                }
-            }
-        }
-
-        if settings.hdr_passthrough {
-            args.push("--target-colorspace-hint=yes".into());
-        }
-        if settings.deband {
-            args.push("--deband=yes".into());
-        }
+        args.push(format!("--input-ipc-server={pipe_name}"));
 
         if req.embedded {
             if let Some(wid) = resolved_wid {
@@ -1919,52 +3541,7 @@ impl MpvEngine {
             args.push(format!("--title=Kino · {}", req.title));
         }
 
-        if let Some(ref bd_dev) = req.bluray_device {
-            let trimmed = bd_dev.trim();
-            if !trimmed.is_empty() {
-                args.push(format!("--bluray-device={trimmed}"));
-            }
-        }
-
-        let is_local_stream_proxy =
-            req.url.starts_with("http://127.0.0.1:") && req.url.contains("/stream/");
-        let is_http_target = req.url.to_ascii_lowercase().starts_with("http://")
-            || req.url.to_ascii_lowercase().starts_with("https://");
-
-        if let Some(p) = profile {
-            if !is_local_stream_proxy && is_http_target {
-                let ua = if p.user_agent.trim().is_empty() {
-                    format!("{}/{}", p.client_name, p.client_version)
-                } else {
-                    p.user_agent.trim().to_string()
-                };
-                args.push(format!("--user-agent={ua}"));
-
-                if !req.resolved_headers_stripped {
-                    let mut hdr_fields = Vec::new();
-                    let auth = build_emby_auth_value(p);
-                    hdr_fields.push(format!("X-Emby-Authorization: {auth}"));
-                    if !p.access_token.is_empty() {
-                        hdr_fields.push(format!("X-Emby-Token: {}", p.access_token));
-                    }
-                    if !hdr_fields.is_empty() {
-                        args.push(format!("--http-header-fields={}", hdr_fields.join(",")));
-                    }
-                }
-                if !p.proxy_url.trim().is_empty() {
-                    args.push(format!("--http-proxy={}", p.proxy_url.trim()));
-                }
-                if p.allow_invalid_certs {
-                    args.push("--tls-verify=no".into());
-                }
-            }
-        }
-
-        if req.start_seconds > 1.0 {
-            args.push(format!("--start={:.1}", req.start_seconds));
-        }
-
-        let mut cmd = Command::new(&ctx.mpv_bin);
+        let mut cmd = Command::new(&mpv_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2009,6 +3586,9 @@ impl MpvEngine {
             }
         };
 
+        let session_id = SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
+        self.active_session_id.store(session_id, Ordering::SeqCst);
+
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let state_arc = self.state.clone();
         if let Ok(mut st) = state_arc.lock() {
@@ -2019,13 +3599,13 @@ impl MpvEngine {
                 speed: settings.default_speed,
                 buffering: true,
                 sub_visibility: true,
-                resolved_sub_font: resolved_sub_font.clone(),
-                sub_ass_override: norm_sub_ass_override.clone(),
-                secondary_sub_pos: sec_sub_pos,
-                secondary_sub_visibility: sec_sub_vis,
-                secondary_sub_delay: sec_sub_delay,
-                secondary_sub_scale: sec_sub_scale,
-                secondary_sub_ass_override: sec_sub_ass_override.clone(),
+                resolved_sub_font: prep.resolved_sub_font,
+                sub_ass_override: prep.norm_sub_ass_override,
+                secondary_sub_pos: prep.sec_sub_pos,
+                secondary_sub_visibility: prep.sec_sub_vis,
+                secondary_sub_delay: prep.sec_sub_delay,
+                secondary_sub_scale: prep.sec_sub_scale,
+                secondary_sub_ass_override: prep.sec_sub_ass_override,
                 ..MpvStateSnapshot::default()
             };
         }
@@ -2035,64 +3615,22 @@ impl MpvEngine {
                 .active
                 .lock()
                 .map_err(|_| "播放器状态锁异常".to_string())?;
-            *guard = Some(ActiveMpv {
+            *guard = Some(ActiveBackend::External(ActiveExternalMpv {
                 child,
                 ipc_tx: tx.clone(),
                 video_host: owned_video_host,
                 explicit_video_hwnd: ctx.video_hwnd,
                 #[cfg(windows)]
                 _job_handle: job_handle,
-            });
+            }));
         }
 
         let bus_clone = ctx.event_bus.clone();
         let sink_clone = ctx.event_sink.clone();
-        let mut ext_subs = req.external_subtitles.clone();
-        for maybe_spec in [&req.primary_sub_selection, &req.secondary_sub_selection] {
-            if let Some(spec) = maybe_spec {
-                if spec.mode == "external" {
-                    if let Some(ref u) = spec.url {
-                        let clean_u = u.trim();
-                        if !clean_u.is_empty() {
-                            let norm_u = normalize_track_path(clean_u);
-                            if !ext_subs
-                                .iter()
-                                .any(|s| normalize_track_path(&s.url) == norm_u)
-                            {
-                                ext_subs.push(ExternalSubtitleSpec {
-                                    index: spec
-                                        .emby_stream_index
-                                        .unwrap_or(9000 + ext_subs.len() as i64),
-                                    language: spec.language.clone().unwrap_or_default(),
-                                    display_title: spec
-                                        .title
-                                        .clone()
-                                        .unwrap_or_else(|| "外挂字幕".to_string()),
-                                    codec: "srt".to_string(),
-                                    url: clean_u.to_string(),
-                                    is_default: false,
-                                    is_forced: false,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut pending_primary_sub = req
-            .primary_sub_selection
-            .clone()
-            .filter(|s| s.mode != "auto");
-        let mut pending_secondary_sub = if sec_is_dup {
-            Some(TrackSelectionSpec {
-                mode: "none".to_string(),
-                ..Default::default()
-            })
-        } else {
-            req.secondary_sub_selection
-                .clone()
-                .filter(|s| s.mode != "auto")
-        };
+        let ext_subs = prep.ext_subs;
+        let mut pending_primary_sub = prep.pending_primary_sub;
+        let mut pending_secondary_sub = prep.pending_secondary_sub;
+        let active_sid_arc = Arc::clone(&self.active_session_id);
 
         #[cfg(windows)]
         {
@@ -2122,6 +3660,9 @@ impl MpvEngine {
                         bus.emit(ev);
                     }
                 };
+                let send_cmd = |cmd: Value| {
+                    let _ = tx_for_events.send(cmd.to_string());
+                };
 
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
@@ -2145,269 +3686,19 @@ impl MpvEngine {
                             match ev {
                                 "property-change" => {
                                     let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                    let data = val.get("data");
-                                    if let Ok(mut st) = state_arc.lock() {
-                                        match name {
-                                            "pause" => {
-                                                st.pause =
-                                                    data.and_then(|v| v.as_bool()).unwrap_or(false);
-                                                force_emit = true;
-                                            }
-                                            "time-pos" => {
-                                                if let Some(t) = data.and_then(|v| v.as_f64()) {
-                                                    st.time_pos = t;
-                                                }
-                                            }
-                                            "duration" => {
-                                                if let Some(d) = data.and_then(|v| v.as_f64()) {
-                                                    st.duration = d;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "volume" => {
-                                                if let Some(v) = data.and_then(|v| v.as_f64()) {
-                                                    st.volume = v;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "mute" => {
-                                                st.mute =
-                                                    data.and_then(|v| v.as_bool()).unwrap_or(false);
-                                                force_emit = true;
-                                            }
-                                            "speed" => {
-                                                if let Some(v) = data.and_then(|v| v.as_f64()) {
-                                                    st.speed = v;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "sub-delay" => {
-                                                if let Some(v) = data.and_then(|v| v.as_f64()) {
-                                                    st.sub_delay = v;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "audio-delay" => {
-                                                if let Some(v) = data.and_then(|v| v.as_f64()) {
-                                                    st.audio_delay = v;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "demuxer-cache-duration" => {
-                                                st.cache_duration =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            }
-                                            "cache-speed" => {
-                                                st.cache_speed =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            }
-                                            "demuxer-cache-state" => {
-                                                if let Some(obj) = data.and_then(|v| v.as_object()) {
-                                                    let bytes = obj
-                                                        .get("fw-bytes")
-                                                        .and_then(|v| {
-                                                            v.as_u64().or_else(|| {
-                                                                v.as_f64().map(|f| f.max(0.0) as u64)
-                                                            })
-                                                        })
-                                                        .or_else(|| {
-                                                            obj.get("total-bytes").and_then(|v| {
-                                                                v.as_u64().or_else(|| {
-                                                                    v.as_f64()
-                                                                        .map(|f| f.max(0.0) as u64)
-                                                                })
-                                                            })
-                                                        })
-                                                        .unwrap_or(0);
-                                                    st.demuxer_cache_bytes = bytes;
-                                                }
-                                            }
-                                            "paused-for-cache" => {
-                                                st.buffering =
-                                                    data.and_then(|v| v.as_bool()).unwrap_or(false);
-                                                force_emit = true;
-                                            }
-                                            "eof-reached" => {
-                                                st.eof_reached =
-                                                    data.and_then(|v| v.as_bool()).unwrap_or(false);
-                                                if st.eof_reached {
-                                                    force_emit = true;
-                                                    emit_bus(CoreEvent::MpvEof);
-                                                    emit_sink("mpv://eof", json!({}));
-                                                }
-                                            }
-                                            "hwdec-current" => {
-                                                st.hwdec_current = data
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                                force_emit = true;
-                                            }
-                                            "video-codec" => {
-                                                st.video_codec = data
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                            }
-                                            "audio-codec-name" => {
-                                                st.audio_codec = data
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                            }
-                                            "video-bitrate" => {
-                                                st.video_bitrate =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            }
-                                            "audio-bitrate" => {
-                                                st.audio_bitrate =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            }
-                                            "frame-drop-count" => {
-                                                st.frame_drop_count = data
-                                                    .and_then(|v| {
-                                                        v.as_u64().or_else(|| {
-                                                            v.as_f64().map(|f| f.max(0.0) as u64)
-                                                        })
-                                                    })
-                                                    .unwrap_or(0);
-                                            }
-                                            "decoder-frame-drop-count" => {
-                                                st.decoder_frame_drop_count = data
-                                                    .and_then(|v| {
-                                                        v.as_u64().or_else(|| {
-                                                            v.as_f64().map(|f| f.max(0.0) as u64)
-                                                        })
-                                                    })
-                                                    .unwrap_or(0);
-                                            }
-                                            "estimated-vf-fps" => {
-                                                st.video_fps =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            }
-                                            "video-params" => {
-                                                if let Some(obj) = data.and_then(|v| v.as_object())
-                                                {
-                                                    st.video_width = obj
-                                                        .get("w")
-                                                        .and_then(|v| v.as_i64())
-                                                        .unwrap_or(0);
-                                                    st.video_height = obj
-                                                        .get("h")
-                                                        .and_then(|v| v.as_i64())
-                                                        .unwrap_or(0);
-                                                    st.video_primaries = obj
-                                                        .get("primaries")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("")
-                                                        .to_string();
-                                                    st.video_gamma = obj
-                                                        .get("gamma")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("")
-                                                        .to_string();
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "audio-params" => {
-                                                if let Some(obj) = data.and_then(|v| v.as_object())
-                                                {
-                                                    st.audio_channels = obj
-                                                        .get("channels")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("")
-                                                        .to_string();
-                                                }
-                                            }
-                                            "track-list" => {
-                                                if let Some(arr) = data.and_then(|v| v.as_array()) {
-                                                    st.track_list = arr.clone();
-                                                    st.primary_sid =
-                                                        active_primary_sub_id(&st.track_list);
-                                                    let pending_cmds = resolve_pending_subs(
-                                                        &st.track_list,
-                                                        &mut pending_primary_sub,
-                                                        &mut pending_secondary_sub,
-                                                        &mut resolved_primary_sid,
-                                                    );
-                                                    for cmd in pending_cmds {
-                                                        let _ = tx_for_events.send(cmd.to_string());
-                                                    }
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "chapter-list" => {
-                                                if let Some(arr) = data.and_then(|v| v.as_array()) {
-                                                    st.chapter_list = arr.clone();
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "ab-loop-a" => {
-                                                st.ab_loop_a = data.and_then(|v| v.as_f64());
-                                                force_emit = true;
-                                            }
-                                            "ab-loop-b" => {
-                                                st.ab_loop_b = data.and_then(|v| v.as_f64());
-                                                force_emit = true;
-                                            }
-                                            "sid" => {
-                                                st.primary_sid = data.and_then(|v| v.as_i64());
-                                                force_emit = true;
-                                            }
-                                            "sub-visibility" => {
-                                                st.sub_visibility = data
-                                                    .and_then(|v| v.as_bool())
-                                                    .unwrap_or(true);
-                                                force_emit = true;
-                                            }
-                                            "sub-text" => {
-                                                st.sub_text = data
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                            }
-                                            "secondary-sid" => {
-                                                st.secondary_sid = data.and_then(|v| v.as_i64());
-                                                force_emit = true;
-                                            }
-                                            "secondary-sub-text" => {
-                                                st.secondary_sub_text = data
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                            }
-                                            "secondary-sub-scale" => {
-                                                if let Some(scale) = data.and_then(|v| v.as_f64()) {
-                                                    st.secondary_sub_scale = scale;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "secondary-sub-ass-override" => {
-                                                if let Some(mode) = data.and_then(|v| v.as_str()) {
-                                                    st.secondary_sub_ass_override =
-                                                        mode.to_string();
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "secondary-sub-delay" => {
-                                                st.secondary_sub_delay =
-                                                    data.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                                force_emit = true;
-                                            }
-                                            "secondary-sub-pos" => {
-                                                if let Some(pos) = data.and_then(|v| v.as_f64()) {
-                                                    st.secondary_sub_pos =
-                                                        pos.round().clamp(0.0, 150.0) as u32;
-                                                    force_emit = true;
-                                                }
-                                            }
-                                            "secondary-sub-visibility" => {
-                                                st.secondary_sub_visibility =
-                                                    data.and_then(|v| v.as_bool()).unwrap_or(false);
-                                                force_emit = true;
-                                            }
-                                            _ => {}
-                                        }
+                                    let data = val.get("data").unwrap_or(&Value::Null);
+                                    if apply_property_change_to_snapshot(
+                                        name,
+                                        data,
+                                        &state_arc,
+                                        &mut pending_primary_sub,
+                                        &mut pending_secondary_sub,
+                                        &mut resolved_primary_sid,
+                                        &emit_bus,
+                                        &emit_sink,
+                                        &send_cmd,
+                                    ) {
+                                        force_emit = true;
                                     }
                                 }
                                 "file-loaded" => {
@@ -2476,64 +3767,31 @@ impl MpvEngine {
 
                             if force_emit || last_emit.elapsed() >= Duration::from_millis(200) {
                                 last_emit = std::time::Instant::now();
-                                if let Ok(st) = state_arc.lock() {
-                                    let snap = st.clone();
-                                    emit_bus(CoreEvent::MpvState(snap.clone()));
-                                    emit_sink("mpv://state", json!(snap));
+                                if active_sid_arc.load(Ordering::Acquire) == session_id {
+                                    if let Ok(st) = state_arc.lock() {
+                                        let snap = st.clone();
+                                        if sink_clone.is_some() {
+                                            emit_sink("mpv://state", json!(&snap));
+                                        }
+                                        emit_bus(CoreEvent::MpvState(snap));
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if let Ok(mut st) = state_arc.lock() {
-                    st.running = false;
+                if active_sid_arc.load(Ordering::Acquire) == session_id {
+                    if let Ok(mut st) = state_arc.lock() {
+                        st.running = false;
+                    }
+                    emit_bus(CoreEvent::MpvStopped);
+                    emit_sink("mpv://stopped", json!({ "ok": true }));
                 }
-                emit_bus(CoreEvent::MpvStopped);
-                emit_sink("mpv://stopped", json!({ "ok": true }));
             });
         }
 
-        let observed = [
-            "pause",
-            "time-pos",
-            "duration",
-            "volume",
-            "mute",
-            "speed",
-            "sub-delay",
-            "audio-delay",
-            "demuxer-cache-duration",
-            "cache-speed",
-            "demuxer-cache-state",
-            "paused-for-cache",
-            "eof-reached",
-            "hwdec-current",
-            "video-codec",
-            "audio-codec-name",
-            "video-bitrate",
-            "audio-bitrate",
-            "frame-drop-count",
-            "decoder-frame-drop-count",
-            "estimated-vf-fps",
-            "video-params",
-            "audio-params",
-            "track-list",
-            "chapter-list",
-            "ab-loop-a",
-            "ab-loop-b",
-            "sid",
-            "sub-visibility",
-            "sub-text",
-            "secondary-sid",
-            "secondary-sub-delay",
-            "secondary-sub-pos",
-            "secondary-sub-visibility",
-            "secondary-sub-text",
-            "secondary-sub-scale",
-            "secondary-sub-ass-override",
-        ];
-        for (i, prop) in observed.iter().enumerate() {
+        for (i, prop) in OBSERVED_PROPERTIES.iter().enumerate() {
             let cmd = json!({ "command": ["observe_property", (i + 1) as i64, prop] });
             let _ = tx.send(cmd.to_string());
         }
@@ -2544,6 +3802,398 @@ impl MpvEngine {
 
         Ok(())
     }
+}
+
+struct PreparedPlayOptions {
+    options: Vec<(String, String)>,
+    sub_ass_style_overrides: Vec<String>,
+    resolved_sub_font: String,
+    norm_sub_ass_override: String,
+    sec_sub_pos: u32,
+    sec_sub_vis: bool,
+    sec_sub_delay: f64,
+    sec_sub_scale: f64,
+    sec_sub_ass_override: String,
+    ext_subs: Vec<ExternalSubtitleSpec>,
+    pending_primary_sub: Option<TrackSelectionSpec>,
+    pending_secondary_sub: Option<TrackSelectionSpec>,
+}
+
+unsafe fn mpv_event_property_to_json(prop: &mpv_event_property) -> Value {
+    if prop.data.is_null() {
+        return Value::Null;
+    }
+    match prop.format {
+        MPV_FORMAT_NONE => Value::Null,
+        MPV_FORMAT_NODE => libmpv_sys::mpv_node_to_json(&*(prop.data as *const mpv_node)),
+        MPV_FORMAT_FLAG => Value::Bool(*(prop.data as *const c_int) != 0),
+        MPV_FORMAT_INT64 => Value::Number((*(prop.data as *const i64)).into()),
+        MPV_FORMAT_DOUBLE => serde_json::Number::from_f64(*(prop.data as *const f64))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        MPV_FORMAT_STRING | MPV_FORMAT_OSD_STRING => {
+            let p = *(prop.data as *const *const c_char);
+            if p.is_null() {
+                Value::Null
+            } else {
+                Value::String(CStr::from_ptr(p).to_string_lossy().into_owned())
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum LibmpvTranslatedCommand {
+    Quit,
+    ObserveProperty { id: u64, name: String },
+    SetPropertyArray { name: String, value: Value },
+    SetPropertyNode { name: String, value: Value },
+    CommandNode { args: Value },
+}
+
+fn translate_json_command_for_libmpv(cmd_json: &Value) -> Option<LibmpvTranslatedCommand> {
+    let args = cmd_json.get("command")?.as_array()?;
+    let op = args.first()?.as_str()?;
+    match op {
+        "quit" => Some(LibmpvTranslatedCommand::Quit),
+        "observe_property" => {
+            let id = args.get(1)?.as_u64()?;
+            let name = args.get(2)?.as_str()?.to_string();
+            Some(LibmpvTranslatedCommand::ObserveProperty { id, name })
+        }
+        "set_property" => {
+            let name = args.get(1)?.as_str()?.to_string();
+            let value = args.get(2)?.clone();
+            if value.is_array() {
+                Some(LibmpvTranslatedCommand::SetPropertyArray { name, value })
+            } else {
+                Some(LibmpvTranslatedCommand::SetPropertyNode { name, value })
+            }
+        }
+        _ => Some(LibmpvTranslatedCommand::CommandNode {
+            args: Value::Array(args.clone()),
+        }),
+    }
+}
+
+fn execute_libmpv_json_command(
+    api: &LibmpvApi,
+    mpv: *mut mpv_handle,
+    cmd_json: &Value,
+    stop_flag: &AtomicBool,
+) {
+    if mpv.is_null() {
+        return;
+    }
+    let Some(translated) = translate_json_command_for_libmpv(cmd_json) else {
+        return;
+    };
+    match translated {
+        LibmpvTranslatedCommand::Quit => {
+            stop_flag.store(true, Ordering::SeqCst);
+            if let Ok(c_quit) = CString::new("quit") {
+                let ptrs = [c_quit.as_ptr(), std::ptr::null()];
+                unsafe {
+                    (api.mpv_command_async)(mpv, 0, ptrs.as_ptr());
+                }
+            }
+        }
+        LibmpvTranslatedCommand::ObserveProperty { id, name } => {
+            if let Ok(c_name) = CString::new(name) {
+                unsafe {
+                    (api.mpv_observe_property)(mpv, id, c_name.as_ptr(), MPV_FORMAT_NODE);
+                }
+            }
+        }
+        LibmpvTranslatedCommand::SetPropertyArray { name, value } => {
+            if let Ok(c_name) = CString::new(name) {
+                let mut owned = OwnedMpvNode::from_json(&value);
+                debug_assert_eq!(owned.as_node_ref().format, MPV_FORMAT_NODE_ARRAY);
+                unsafe {
+                    (api.mpv_set_property_async)(
+                        mpv,
+                        0,
+                        c_name.as_ptr(),
+                        MPV_FORMAT_NODE,
+                        owned.as_node_mut_ptr() as *mut c_void,
+                    );
+                }
+            }
+        }
+        LibmpvTranslatedCommand::SetPropertyNode { name, value } => {
+            if let Ok(c_name) = CString::new(name) {
+                let mut owned = OwnedMpvNode::from_json(&value);
+                unsafe {
+                    (api.mpv_set_property_async)(
+                        mpv,
+                        0,
+                        c_name.as_ptr(),
+                        MPV_FORMAT_NODE,
+                        owned.as_node_mut_ptr() as *mut c_void,
+                    );
+                }
+            }
+        }
+        LibmpvTranslatedCommand::CommandNode { args } => {
+            let mut owned = OwnedMpvNode::from_json(&args);
+            unsafe {
+                (api.mpv_command_node_async)(mpv, 0, owned.as_node_mut_ptr());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_property_change_to_snapshot(
+    name: &str,
+    data: &Value,
+    state_arc: &Arc<Mutex<MpvStateSnapshot>>,
+    pending_primary_sub: &mut Option<TrackSelectionSpec>,
+    pending_secondary_sub: &mut Option<TrackSelectionSpec>,
+    resolved_primary_sid: &mut Option<i64>,
+    emit_bus: &dyn Fn(CoreEvent),
+    emit_sink: &dyn Fn(&str, Value),
+    send_cmd: &dyn Fn(Value),
+) -> bool {
+    let mut force_emit = false;
+    let Ok(mut st) = state_arc.lock() else {
+        return false;
+    };
+    let data_opt = (!data.is_null()).then_some(data);
+    match name {
+        "pause" => {
+            st.pause = data_opt.and_then(|v| v.as_bool()).unwrap_or(false);
+            force_emit = true;
+        }
+        "time-pos" => {
+            if let Some(t) = data_opt.and_then(|v| v.as_f64()) {
+                st.time_pos = t;
+            }
+        }
+        "duration" => {
+            if let Some(d) = data_opt.and_then(|v| v.as_f64()) {
+                st.duration = d;
+                force_emit = true;
+            }
+        }
+        "volume" => {
+            if let Some(v) = data_opt.and_then(|v| v.as_f64()) {
+                st.volume = v;
+                force_emit = true;
+            }
+        }
+        "mute" => {
+            st.mute = data_opt.and_then(|v| v.as_bool()).unwrap_or(false);
+            force_emit = true;
+        }
+        "speed" => {
+            if let Some(v) = data_opt.and_then(|v| v.as_f64()) {
+                st.speed = v;
+                force_emit = true;
+            }
+        }
+        "sub-delay" => {
+            if let Some(v) = data_opt.and_then(|v| v.as_f64()) {
+                st.sub_delay = v;
+                force_emit = true;
+            }
+        }
+        "audio-delay" => {
+            if let Some(v) = data_opt.and_then(|v| v.as_f64()) {
+                st.audio_delay = v;
+                force_emit = true;
+            }
+        }
+        "demuxer-cache-duration" => {
+            st.cache_duration = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+        "cache-speed" => {
+            st.cache_speed = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+        "demuxer-cache-state" => {
+            if let Some(obj) = data_opt.and_then(|v| v.as_object()) {
+                let bytes = obj
+                    .get("fw-bytes")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                    })
+                    .or_else(|| {
+                        obj.get("total-bytes").and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                        })
+                    })
+                    .unwrap_or(0);
+                st.demuxer_cache_bytes = bytes;
+            }
+        }
+        "paused-for-cache" => {
+            st.buffering = data_opt.and_then(|v| v.as_bool()).unwrap_or(false);
+            force_emit = true;
+        }
+        "eof-reached" => {
+            st.eof_reached = data_opt.and_then(|v| v.as_bool()).unwrap_or(false);
+            if st.eof_reached {
+                force_emit = true;
+                emit_bus(CoreEvent::MpvEof);
+                emit_sink("mpv://eof", json!({}));
+            }
+        }
+        "hwdec-current" => {
+            st.hwdec_current = data_opt
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            force_emit = true;
+        }
+        "video-codec" => {
+            st.video_codec = data_opt
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        "audio-codec-name" => {
+            st.audio_codec = data_opt
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        "video-bitrate" => {
+            st.video_bitrate = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+        "audio-bitrate" => {
+            st.audio_bitrate = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+        "frame-drop-count" => {
+            st.frame_drop_count = data_opt
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                })
+                .unwrap_or(0);
+        }
+        "decoder-frame-drop-count" => {
+            st.decoder_frame_drop_count = data_opt
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                })
+                .unwrap_or(0);
+        }
+        "estimated-vf-fps" => {
+            st.video_fps = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+        "video-params" => {
+            if let Some(obj) = data_opt.and_then(|v| v.as_object()) {
+                st.video_width = obj.get("w").and_then(|v| v.as_i64()).unwrap_or(0);
+                st.video_height = obj.get("h").and_then(|v| v.as_i64()).unwrap_or(0);
+                st.video_primaries = obj
+                    .get("primaries")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                st.video_gamma = obj
+                    .get("gamma")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                force_emit = true;
+            }
+        }
+        "audio-params" => {
+            if let Some(obj) = data_opt.and_then(|v| v.as_object()) {
+                st.audio_channels = obj
+                    .get("channels")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+        "track-list" => {
+            if let Some(arr) = data_opt.and_then(|v| v.as_array()) {
+                st.track_list = arr.clone();
+                st.primary_sid = active_primary_sub_id(&st.track_list);
+                let pending_cmds = resolve_pending_subs(
+                    &st.track_list,
+                    pending_primary_sub,
+                    pending_secondary_sub,
+                    resolved_primary_sid,
+                );
+                for cmd in pending_cmds {
+                    send_cmd(cmd);
+                }
+                force_emit = true;
+            }
+        }
+        "chapter-list" => {
+            if let Some(arr) = data_opt.and_then(|v| v.as_array()) {
+                st.chapter_list = arr.clone();
+                force_emit = true;
+            }
+        }
+        "ab-loop-a" => {
+            st.ab_loop_a = data_opt.and_then(|v| v.as_f64());
+            force_emit = true;
+        }
+        "ab-loop-b" => {
+            st.ab_loop_b = data_opt.and_then(|v| v.as_f64());
+            force_emit = true;
+        }
+        "sid" => {
+            st.primary_sid = data_opt.and_then(|v| v.as_i64());
+            force_emit = true;
+        }
+        "sub-visibility" => {
+            st.sub_visibility = data_opt.and_then(|v| v.as_bool()).unwrap_or(true);
+            force_emit = true;
+        }
+        "sub-text" => {
+            st.sub_text = data_opt
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        "secondary-sid" => {
+            st.secondary_sid = data_opt.and_then(|v| v.as_i64());
+            force_emit = true;
+        }
+        "secondary-sub-text" => {
+            st.secondary_sub_text = data_opt
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        "secondary-sub-scale" => {
+            if let Some(scale) = data_opt.and_then(|v| v.as_f64()) {
+                st.secondary_sub_scale = scale;
+                force_emit = true;
+            }
+        }
+        "secondary-sub-ass-override" => {
+            if let Some(mode) = data_opt.and_then(|v| v.as_str()) {
+                st.secondary_sub_ass_override = mode.to_string();
+                force_emit = true;
+            }
+        }
+        "secondary-sub-delay" => {
+            st.secondary_sub_delay = data_opt.and_then(|v| v.as_f64()).unwrap_or(0.0);
+            force_emit = true;
+        }
+        "secondary-sub-pos" => {
+            if let Some(pos) = data_opt.and_then(|v| v.as_f64()) {
+                st.secondary_sub_pos = pos.round().clamp(0.0, 150.0) as u32;
+                force_emit = true;
+            }
+        }
+        "secondary-sub-visibility" => {
+            st.secondary_sub_visibility = data_opt.and_then(|v| v.as_bool()).unwrap_or(false);
+            force_emit = true;
+        }
+        _ => {}
+    }
+    force_emit
 }
 
 fn format_hhmmss(secs: f64) -> String {
@@ -2927,14 +4577,14 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         {
             let mut active = engine.active.lock().unwrap();
-            *active = Some(ActiveMpv {
+            *active = Some(ActiveBackend::External(ActiveExternalMpv {
                 child: dummy_child,
                 ipc_tx: tx,
                 video_host: None,
                 explicit_video_hwnd: None,
                 #[cfg(windows)]
                 _job_handle: 0,
-            });
+            }));
         }
 
         {
@@ -2982,9 +4632,355 @@ mod tests {
         assert_eq!(active_primary_sub_id(&snap.track_list), Some(2));
 
         let inst_opt = engine.active.lock().unwrap().take();
-        if let Some(mut inst) = inst_opt {
+        if let Some(ActiveBackend::External(mut inst)) = inst_opt {
             let _ = inst.child.wait();
         }
+    }
+
+    #[test]
+    fn backend_kind_labels_and_translate_json_command_for_libmpv_work() {
+        assert_eq!(MpvBackendKind::InProcessLibmpv.as_label(), "libmpv-opengl");
+        assert_eq!(MpvBackendKind::ExternalMpv.as_label(), "external-mpv");
+
+        let engine = MpvEngine::default();
+        assert_eq!(engine.backend_kind(), MpvBackendKind::ExternalMpv);
+        assert_eq!(engine.backend_label(), "external-mpv");
+        assert!(!engine.is_inprocess_libmpv_active());
+        assert!(!engine.has_pending_render_work());
+
+        assert_eq!(
+            translate_json_command_for_libmpv(&json!({ "command": ["quit"] })),
+            Some(LibmpvTranslatedCommand::Quit)
+        );
+        assert_eq!(
+            translate_json_command_for_libmpv(&json!({
+                "command": ["observe_property", 4, "volume"]
+            })),
+            Some(LibmpvTranslatedCommand::ObserveProperty {
+                id: 4,
+                name: "volume".into()
+            })
+        );
+        assert_eq!(
+            translate_json_command_for_libmpv(&json!({
+                "command": ["set_property", "sub-ass-style-overrides", ["Fontname=SimHei", "Bold=1"]]
+            })),
+            Some(LibmpvTranslatedCommand::SetPropertyArray {
+                name: "sub-ass-style-overrides".into(),
+                value: json!(["Fontname=SimHei", "Bold=1"])
+            })
+        );
+        assert_eq!(
+            translate_json_command_for_libmpv(&json!({
+                "command": ["set_property", "pause", true]
+            })),
+            Some(LibmpvTranslatedCommand::SetPropertyNode {
+                name: "pause".into(),
+                value: json!(true)
+            })
+        );
+        assert_eq!(
+            translate_json_command_for_libmpv(&json!({
+                "command": ["change-list", "glsl-shaders", "set", "C:/a.glsl;C:/b.glsl"]
+            })),
+            Some(LibmpvTranslatedCommand::CommandNode {
+                args: json!(["change-list", "glsl-shaders", "set", "C:/a.glsl;C:/b.glsl"])
+            })
+        );
+    }
+
+    #[test]
+    fn apply_property_change_to_snapshot_maps_telemetry_and_tracks() {
+        let state = Arc::new(Mutex::new(MpvStateSnapshot::default()));
+        let mut p1 = None;
+        let mut p2 = None;
+        let mut resolved = None;
+        let emit_bus = |_ev: CoreEvent| {};
+        let emit_sink = |_name: &str, _val: Value| {};
+        let send_cmd = |_cmd: Value| {};
+
+        assert!(apply_property_change_to_snapshot(
+            "hwdec-current",
+            &json!("d3d11va"),
+            &state,
+            &mut p1,
+            &mut p2,
+            &mut resolved,
+            &emit_bus,
+            &emit_sink,
+            &send_cmd,
+        ));
+        assert!(apply_property_change_to_snapshot(
+            "video-params",
+            &json!({ "w": 1920, "h": 1080, "primaries": "bt.709", "gamma": "bt.1886" }),
+            &state,
+            &mut p1,
+            &mut p2,
+            &mut resolved,
+            &emit_bus,
+            &emit_sink,
+            &send_cmd,
+        ));
+        assert!(!apply_property_change_to_snapshot(
+            "cache-speed",
+            &json!(2_048_000.0),
+            &state,
+            &mut p1,
+            &mut p2,
+            &mut resolved,
+            &emit_bus,
+            &emit_sink,
+            &send_cmd,
+        ));
+        assert!(!apply_property_change_to_snapshot(
+            "demuxer-cache-state",
+            &json!({ "fw-bytes": 16_777_216 }),
+            &state,
+            &mut p1,
+            &mut p2,
+            &mut resolved,
+            &emit_bus,
+            &emit_sink,
+            &send_cmd,
+        ));
+
+        let snap = state.lock().unwrap().clone();
+        assert_eq!(snap.hwdec_current, "d3d11va");
+        assert_eq!(snap.video_width, 1920);
+        assert_eq!(snap.video_height, 1080);
+        assert_eq!(snap.video_primaries, "bt.709");
+        assert_eq!(snap.video_gamma, "bt.1886");
+        assert_eq!(snap.cache_speed, 2_048_000.0);
+        assert_eq!(snap.demuxer_cache_bytes, 16_777_216);
+    }
+
+    #[test]
+    fn inprocess_command_channel_receives_swap_and_style_commands_without_blocking() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("mpv")
+            .join("libmpv-2.dll");
+        if !bundled.is_file() {
+            return;
+        }
+        let api = LibmpvApi::load_from_candidates(&[bundled]).unwrap();
+        let engine = MpvEngine::default();
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<Value>();
+        {
+            let mut active = engine.active.lock().unwrap();
+            *active = Some(ActiveBackend::InProcess(ActiveLibmpv {
+                session_id: 99,
+                api,
+                mpv: SendMpvHandle(ptr::null_mut()),
+                cmd_tx,
+            }));
+        }
+        {
+            let mut st = engine.state.lock().unwrap();
+            st.running = true;
+            st.primary_sid = Some(1);
+            st.secondary_sid = Some(2);
+            st.track_list = vec![
+                json!({ "id": 1, "type": "sub", "selected": true }),
+                json!({ "id": 2, "type": "sub", "selected": false }),
+            ];
+        }
+
+        engine.swap_subtitles().expect("swap_subtitles on inprocess");
+        let style = engine
+            .apply_subtitle_style(&SubtitleStyleRequest {
+                sub_font: "SimHei".into(),
+                sub_bold: false,
+                sub_border_size: 2.4,
+                sub_shadow_offset: 1.0,
+                sub_ass_override: "clean_font".into(),
+            })
+            .expect("apply_subtitle_style on inprocess");
+        assert!(style.applied_to_running_mpv);
+
+        let mut received = Vec::new();
+        while let Ok(v) = cmd_rx.try_recv() {
+            received.push(v);
+        }
+        assert_eq!(received.len(), 10);
+        assert_eq!(
+            received[9]["command"],
+            json!([
+                "set_property",
+                "sub-ass-style-overrides",
+                ["Fontname=SimHei"]
+            ])
+        );
+
+        let _ = engine.active.lock().unwrap().take();
+    }
+
+    #[test]
+    fn real_libmpv_node_array_sub_ass_style_overrides_and_pending_work() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("mpv")
+            .join("libmpv-2.dll");
+        if !bundled.is_file() {
+            return;
+        }
+        let api = LibmpvApi::load_from_candidates(&[bundled]).unwrap();
+        let mpv = unsafe { (api.mpv_create)() };
+        assert!(!mpv.is_null());
+        unsafe {
+            let vo = CString::new("vo").unwrap();
+            let null_val = CString::new("null").unwrap();
+            assert_eq!(
+                (api.mpv_set_option_string)(mpv, vo.as_ptr(), null_val.as_ptr()),
+                0
+            );
+            assert_eq!((api.mpv_initialize)(mpv), 0);
+
+            let prop = CString::new("sub-ass-style-overrides").unwrap();
+            let mut owned = OwnedMpvNode::from_string_array(&[
+                "Fontname=Noto Sans SC Medium".to_string(),
+                "Bold=1".to_string(),
+            ]);
+            assert_eq!(owned.as_node_ref().format, MPV_FORMAT_NODE_ARRAY);
+            let rc = (api.mpv_set_property)(
+                mpv,
+                prop.as_ptr(),
+                MPV_FORMAT_NODE,
+                owned.as_node_mut_ptr() as *mut c_void,
+            );
+            assert_eq!(
+                rc,
+                0,
+                "mpv_set_property(MPV_FORMAT_NODE -> MPV_FORMAT_NODE_ARRAY) failed: {}",
+                api.error_string(rc)
+            );
+
+            let read_back = (api.mpv_get_property_string)(mpv, prop.as_ptr());
+            assert!(!read_back.is_null());
+            let read_str = CStr::from_ptr(read_back).to_string_lossy().into_owned();
+            (api.mpv_free)(read_back as *mut c_void);
+            assert!(read_str.contains("Fontname=Noto Sans SC Medium"));
+            assert!(read_str.contains("Bold=1"));
+
+            (api.mpv_terminate_destroy)(mpv);
+        }
+
+        let engine = MpvEngine::default();
+        assert!(!engine.has_pending_render_work());
+        let (tx, _rx) = std_mpsc::channel();
+        {
+            let mut guard = engine.render_bridge.inner.lock().unwrap();
+            guard.pending_init = Some(PendingRenderInit {
+                session_id: 777,
+                api: Arc::clone(&api),
+                mpv: SendMpvHandle(ptr::null_mut()),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                event_thread: None,
+                cmd_thread: None,
+                ready_tx: tx,
+            });
+        }
+        assert!(engine.has_pending_render_work());
+        {
+            let mut guard = engine.render_bridge.inner.lock().unwrap();
+            guard.pending_init.take();
+        }
+        assert!(!engine.has_pending_render_work());
+    }
+
+    #[test]
+    fn lifecycle_teardown_is_idempotent_and_joins_bridge_owned_threads_before_destroy() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("mpv")
+            .join("libmpv-2.dll");
+        if !bundled.is_file() {
+            return;
+        }
+        let api = LibmpvApi::load_from_candidates(&[bundled]).unwrap();
+        let mpv = unsafe { (api.mpv_create)() };
+        assert!(!mpv.is_null());
+        unsafe {
+            let vo = CString::new("vo").unwrap();
+            let null_val = CString::new("null").unwrap();
+            assert_eq!(
+                (api.mpv_set_option_string)(mpv, vo.as_ptr(), null_val.as_ptr()),
+                0
+            );
+            assert_eq!((api.mpv_initialize)(mpv), 0);
+        }
+
+        let engine = MpvEngine::default();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ev_stopped = Arc::new(AtomicBool::new(false));
+        let cmd_stopped = Arc::new(AtomicBool::new(false));
+
+        let ev_flag = Arc::clone(&stop_flag);
+        let ev_done = Arc::clone(&ev_stopped);
+        let ev_api = Arc::clone(&api);
+        let ev_mpv = SendMpvHandle(mpv);
+        let event_thread = std::thread::spawn(move || {
+            let ev_mpv = ev_mpv;
+            while !ev_flag.load(Ordering::Acquire) {
+                let ev_ptr = unsafe { (ev_api.mpv_wait_event)(ev_mpv.0, 0.25) };
+                if !ev_ptr.is_null() {
+                    let ev = unsafe { &*ev_ptr };
+                    if ev.event_id == MPV_EVENT_SHUTDOWN {
+                        break;
+                    }
+                }
+            }
+            ev_done.store(true, Ordering::Release);
+        });
+
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<Value>();
+        let cmd_flag = Arc::clone(&stop_flag);
+        let cmd_done = Arc::clone(&cmd_stopped);
+        let cmd_thread = std::thread::spawn(move || {
+            while !cmd_flag.load(Ordering::Acquire) {
+                match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(_) => {}
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            cmd_done.store(true, Ordering::Release);
+        });
+
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        let sid = 8888;
+        {
+            let mut guard = engine.render_bridge.inner.lock().unwrap();
+            guard.pending_init = Some(PendingRenderInit {
+                session_id: sid,
+                api: Arc::clone(&api),
+                mpv: SendMpvHandle(mpv),
+                stop_flag: Arc::clone(&stop_flag),
+                event_thread: Some(event_thread),
+                cmd_thread: Some(cmd_thread),
+                ready_tx,
+            });
+        }
+        {
+            let mut active = engine.active.lock().unwrap();
+            *active = Some(ActiveBackend::InProcess(ActiveLibmpv {
+                session_id: sid,
+                api,
+                mpv: SendMpvHandle(mpv),
+                cmd_tx,
+            }));
+        }
+
+        // 1. First stop_with_bus sends direct `quit`, tears down pending_init, and joins both threads
+        engine.stop_with_bus(None, None);
+        assert!(ev_stopped.load(Ordering::Acquire));
+        assert!(cmd_stopped.load(Ordering::Acquire));
+        assert!(matches!(ready_rx.try_recv(), Ok(Err(_))));
+        assert!(!engine.has_pending_render_work());
+
+        // 2. Second enqueue_teardown_by_session for the same sid must be a safe no-op (zero double-destroy)
+        engine.render_bridge.enqueue_teardown_by_session(sid);
+        assert!(!engine.render_bridge.is_session_active(sid));
     }
 
     #[test]
@@ -3040,6 +5036,16 @@ mod tests {
             ("Noto Sans SC Medium".to_string(), None)
         );
 
+        fs::write(tmp.join("MiSans-Medium.ttf"), b"misans-med").unwrap();
+        assert_eq!(
+            resolve_clean_sub_font_in_dirs("auto", std::slice::from_ref(&tmp)),
+            ("MiSans Medium".to_string(), None)
+        );
+        assert_eq!(
+            resolve_clean_sub_font_in_dirs("MiSans Medium", std::slice::from_ref(&tmp)),
+            ("MiSans Medium".to_string(), None)
+        );
+
         assert_eq!(
             resolve_clean_sub_font_in_dirs("Microsoft YaHei", std::slice::from_ref(&tmp)),
             ("Microsoft YaHei".to_string(), Some(true))
@@ -3055,6 +5061,8 @@ mod tests {
 
         let (host_font, host_bold) = resolve_clean_sub_font("auto");
         let allowed = [
+            "MiSans Medium",
+            "MiSans",
             "Noto Sans SC Medium",
             "Noto Sans SC",
             "Source Han Sans SC",

@@ -1264,7 +1264,7 @@ mod tests {
         // Server filter pills render with #20222B when inactive
         let beta_pill_rect = texts
             .iter()
-            .find(|(r, t, _)| t.contains("Beta Node") && t.len() > "Beta Node".len() && r.min.y > active_tab_text.0.max.y)
+            .find(|(r, t, _)| t.contains("Beta Node") && r.min.y > active_tab_text.0.max.y)
             .map(|(r, _, _)| *r)
             .expect("Beta Node server filter pill must render");
         let has_server_pill_bg = rects.iter().any(|(r, fill, stroke, _)| {

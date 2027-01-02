@@ -13,16 +13,18 @@ mod imp {
         ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-        IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM,
-        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, WINDOWPLACEMENT,
-        WM_GETMINMAXINFO, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE,
+        EnumChildWindows, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement,
+        GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+        HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO,
+        NCCALCSIZE_PARAMS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOWNA, WINDOWPLACEMENT, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONUP,
+        WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE,
         WM_WINDOWPOSCHANGED, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZE, WS_MAXIMIZEBOX,
         WS_MINIMIZEBOX, WS_THICKFRAME,
     };
@@ -35,6 +37,7 @@ mod imp {
         pub is_fullscreen: AtomicBool,
         pub is_pip: AtomicBool,
         pub is_topmost: AtomicBool,
+        pub dragging_from_overlay: AtomicBool,
         saved_placement: Mutex<Option<WINDOWPLACEMENT>>,
         saved_pip_rect: Mutex<Option<RECT>>,
         saved_pip_was_topmost: AtomicBool,
@@ -48,6 +51,7 @@ mod imp {
                 is_fullscreen: AtomicBool::new(false),
                 is_pip: AtomicBool::new(false),
                 is_topmost: AtomicBool::new(false),
+                dragging_from_overlay: AtomicBool::new(false),
                 saved_placement: Mutex::new(None),
                 saved_pip_rect: Mutex::new(None),
                 saved_pip_was_topmost: AtomicBool::new(false),
@@ -367,6 +371,16 @@ mod imp {
                 }
                 res
             }
+            WM_EXITSIZEMOVE => {
+                let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
+                if state.dragging_from_overlay.swap(false, Ordering::AcqRel) {
+                    let ov = state.overlay_hwnd.load(Ordering::Acquire);
+                    if ov != 0 && IsWindow(ov as HWND) != 0 {
+                        let _ = PostMessageW(ov as HWND, WM_LBUTTONUP, 0, 0);
+                    }
+                }
+                res
+            }
             WM_NCDESTROY => {
                 if let Ok(mut map) = states_map().lock() {
                     map.remove(&main_isize);
@@ -493,10 +507,39 @@ mod imp {
     }
 
     pub fn minimize(hwnd: isize) {
-        if hwnd != 0 {
-            unsafe {
-                let _ = ShowWindow(hwnd as HWND, SW_MINIMIZE);
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd as HWND, SW_MINIMIZE);
+        }
+    }
+
+    pub fn start_window_drag(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        if let Ok(map) = states_map().lock() {
+            if let Some(st) = map.get(&hwnd) {
+                if st.is_fullscreen.load(Ordering::Acquire) {
+                    return;
+                }
+                if st.overlay_hwnd.load(Ordering::Acquire) != 0 {
+                    st.dragging_from_overlay.store(true, Ordering::Release);
+                }
             }
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) == 0 {
+                return;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let lparam = (((pt.y as i16 as u16 as u32) << 16)
+                | (pt.x as i16 as u16 as u32)) as isize;
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, lparam);
         }
     }
 
@@ -807,6 +850,13 @@ pub fn ensure_theater_sync(main_hwnd: isize, video_hwnd: isize, overlay_hwnd: is
     imp::ensure_theater_sync(main_hwnd, video_hwnd, overlay_hwnd);
     #[cfg(not(windows))]
     let _ = (main_hwnd, video_hwnd, overlay_hwnd);
+}
+
+pub fn start_window_drag(hwnd: isize) {
+    #[cfg(windows)]
+    imp::start_window_drag(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
 }
 
 pub fn get_client_screen_rect(hwnd: isize) -> Option<[i32; 4]> {

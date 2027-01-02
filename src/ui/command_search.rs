@@ -81,6 +81,39 @@ struct RightTag<'a> {
     text: &'a str,
     accent: bool,
     boxed: bool,
+    icon: Option<&'a str>,
+}
+
+impl<'a> RightTag<'a> {
+    #[inline]
+    fn plain(text: &'a str) -> Self {
+        Self {
+            text,
+            accent: false,
+            boxed: false,
+            icon: None,
+        }
+    }
+
+    #[inline]
+    fn chip(text: &'a str, accent: bool) -> Self {
+        Self {
+            text,
+            accent,
+            boxed: true,
+            icon: None,
+        }
+    }
+
+    #[inline]
+    fn server_chip(text: &'a str, accent: bool) -> Self {
+        Self {
+            text,
+            accent,
+            boxed: true,
+            icon: Some(regular::HARD_DRIVES),
+        }
+    }
 }
 
 #[inline]
@@ -144,22 +177,27 @@ fn detect_quality_tag(item: &Value) -> Option<&'static str> {
     }
 }
 
-fn format_item_type_tag(item: &Value) -> Option<String> {
+fn format_item_type_tag(item: &Value, lang: UiLang) -> Option<String> {
     let itype = item.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-    if itype == "Episode" {
-        let s = item
-            .get("ParentIndexNumber")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-        let e = item
-            .get("IndexNumber")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-        Some(format!("S{s:02}E{e:02}"))
-    } else if !itype.is_empty() {
-        Some(itype.to_string())
-    } else {
-        None
+    match itype {
+        "Episode" => {
+            let s = item
+                .get("ParentIndexNumber")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            let e = item
+                .get("IndexNumber")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            Some(format!("S{s:02}E{e:02}"))
+        }
+        "Series" => Some(tr(lang, "剧集", "Series").to_string()),
+        "Movie" => Some(tr(lang, "电影", "Movie").to_string()),
+        "BoxSet" => Some(tr(lang, "合集", "Collection").to_string()),
+        "Season" => Some(tr(lang, "季", "Season").to_string()),
+        "Person" => Some(tr(lang, "演职员", "Person").to_string()),
+        "" => None,
+        other => Some(other.to_string()),
     }
 }
 
@@ -226,6 +264,18 @@ fn paint_section_header(
     });
 }
 
+fn measure_mono_tag_width(ui: &Ui, tag: RightTag<'_>, color: Color32) -> f32 {
+    let raw_w = ui
+        .painter()
+        .layout_no_wrap(tag.text.to_string(), mono_12(), color)
+        .size()
+        .x
+        .ceil();
+    let pad_x = if tag.boxed { 14.0 } else { 4.0 };
+    let icon_w = if tag.icon.is_some() { 14.0 } else { 0.0 };
+    raw_w + pad_x + icon_w + 1.0
+}
+
 fn paint_mono_tag_chip(
     ui: &Ui,
     tokens: &ThemeTokens,
@@ -239,11 +289,24 @@ fn paint_mono_tag_chip(
     } else {
         tokens.muted
     };
-    let mut job = egui::text::LayoutJob::simple_singleline(tag.text.to_string(), mono_12(), fg);
-    job.wrap = egui::epaint::text::TextWrapping::truncate_at_width((max_w - 14.0).max(20.0));
-    let galley = ui.painter().layout_job(job);
     let pad_x = if tag.boxed { 14.0 } else { 4.0 };
-    let chip_w = (galley.size().x + pad_x).min(max_w);
+    let icon_w = if tag.icon.is_some() { 14.0 } else { 0.0 };
+    let text_budget = (max_w - pad_x - icon_w).max(20.0);
+
+    let full_galley = ui
+        .painter()
+        .layout_no_wrap(tag.text.to_string(), mono_12(), fg);
+    let galley = if full_galley.size().x <= text_budget + 0.5 {
+        full_galley
+    } else {
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(tag.text.to_string(), mono_12(), fg);
+        job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(text_budget);
+        ui.painter().layout_job(job)
+    };
+
+    let content_w = icon_w + galley.size().x;
+    let chip_w = (content_w + pad_x).min(max_w);
     if tag.boxed {
         let br = Rect::from_min_size(pos2(right_x - chip_w, center_y - 10.0), vec2(chip_w, 20.0));
         let (bg, border) = if tag.accent {
@@ -258,20 +321,41 @@ fn paint_mono_tag_chip(
             border,
             StrokeKind::Inside,
         );
-        ui.painter().galley(
-            pos2(
-                br.center().x - galley.size().x * 0.5,
-                br.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            fg,
-        );
+        let content_start_x = br.center().x - content_w * 0.5;
+        if let Some(ic) = tag.icon {
+            paint_icon(
+                ui,
+                pos2(content_start_x + 5.0, br.center().y),
+                ic,
+                11.0,
+                fg,
+            );
+        }
+        let text_y = if galley.mesh_bounds.is_positive() {
+            br.center().y - galley.mesh_bounds.center().y
+        } else {
+            br.center().y - galley.size().y * 0.5
+        };
+        ui.painter()
+            .galley(pos2(content_start_x + icon_w, text_y), galley, fg);
     } else {
-        ui.painter().galley(
-            pos2(right_x - chip_w + 2.0, center_y - galley.size().y * 0.5),
-            galley,
-            fg,
-        );
+        let content_start_x = right_x - chip_w + pad_x * 0.5;
+        if let Some(ic) = tag.icon {
+            paint_icon(
+                ui,
+                pos2(content_start_x + 5.0, center_y),
+                ic,
+                11.0,
+                fg,
+            );
+        }
+        let text_y = if galley.mesh_bounds.is_positive() {
+            center_y - galley.mesh_bounds.center().y
+        } else {
+            center_y - galley.size().y * 0.5
+        };
+        ui.painter()
+            .galley(pos2(content_start_x + icon_w, text_y), galley, fg);
     }
     chip_w
 }
@@ -313,12 +397,12 @@ fn render_cmd_row(
                 rect,
                 CornerRadius::same(radii::DEFAULT as u8),
                 tokens.surface_high.gamma_multiply(active_t),
-                Stroke::new(1.0, tokens.primary.gamma_multiply(0.85 * active_t)),
+                Stroke::new(1.0, tokens.primary.gamma_multiply(0.32 * active_t)),
                 StrokeKind::Inside,
             );
             let bar = Rect::from_min_size(
-                pos2(rect.min.x + 2.0, rect.min.y + 8.0),
-                vec2(3.0, rect.height() - 16.0),
+                pos2(rect.min.x + 3.0, rect.min.y + 8.0),
+                vec2(2.5, rect.height() - 16.0),
             );
             p.rect_filled(
                 bar,
@@ -359,13 +443,9 @@ fn render_cmd_row(
             if tag.text.is_empty() {
                 continue;
             }
-            let est_w = ui
-                .painter()
-                .layout_no_wrap(tag.text.to_string(), mono_12(), tokens.muted)
-                .size()
-                .x
-                + if tag.boxed { 14.0 } else { 6.0 };
-            let capped_w = est_w.min(116.0);
+            let est_w = measure_mono_tag_width(ui, tag, tokens.muted);
+            let max_single = if tag.boxed { 136.0 } else { 156.0 };
+            let capped_w = est_w.min(max_single);
             if tags_used + capped_w > available_for_tags && tags_used > 0.0 {
                 continue;
             }
@@ -536,7 +616,7 @@ pub fn render_command_search(
                         .inner_margin(Margin::symmetric(16, 14))
                         .show(ui, |ui| {
                             let input_frame_stroke = if was_focused {
-                                Stroke::new(2.0, tokens.primary)
+                                Stroke::new(1.5, tokens.primary.gamma_multiply(0.75))
                             } else {
                                 Stroke::new(1.0, tokens.border)
                             };
@@ -756,11 +836,7 @@ pub fn render_command_search(
                                             let idx = row_cursor;
                                             row_cursor += 1;
                                             let is_sel = state.selected_index == idx;
-                                            let tags = [RightTag {
-                                                text: "Enter",
-                                                accent: is_sel,
-                                                boxed: true,
-                                            }];
+                                            let tags = [RightTag::chip("Enter", is_sel)];
                                             let clicked = render_cmd_row(
                                                 ui,
                                                 tokens,
@@ -811,7 +887,7 @@ pub fn render_command_search(
                                                     regular::FILM_STRIP
                                                 };
                                                 let quality = detect_quality_tag(&item);
-                                                let type_tag = format_item_type_tag(&item);
+                                                let type_tag = format_item_type_tag(&item, lang);
                                                 let meta_tag = format_item_year_rating(&item);
 
                                                 let idx = row_cursor;
@@ -820,25 +896,13 @@ pub fn render_command_search(
 
                                                 let mut tags: Vec<RightTag<'_>> = Vec::with_capacity(3);
                                                 if let Some(q) = quality {
-                                                    tags.push(RightTag {
-                                                        text: q,
-                                                        accent: is_sel,
-                                                        boxed: true,
-                                                    });
+                                                    tags.push(RightTag::chip(q, is_sel));
                                                 }
                                                 if let Some(ref t) = type_tag {
-                                                    tags.push(RightTag {
-                                                        text: t.as_str(),
-                                                        accent: false,
-                                                        boxed: true,
-                                                    });
+                                                    tags.push(RightTag::chip(t.as_str(), false));
                                                 }
                                                 if let Some(ref m) = meta_tag {
-                                                    tags.push(RightTag {
-                                                        text: m.as_str(),
-                                                        accent: false,
-                                                        boxed: false,
-                                                    });
+                                                    tags.push(RightTag::plain(m.as_str()));
                                                 }
 
                                                 let clicked = render_cmd_row(
@@ -880,7 +944,24 @@ pub fn render_command_search(
                                                 .get("Name")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("Untitled");
+                                            let ftype = fi
+                                                .item
+                                                .get("Type")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Media");
+                                            let glyph = if ftype == "Series" || ftype == "Episode" {
+                                                regular::TELEVISION
+                                            } else if ftype == "BoxSet" {
+                                                regular::FOLDER
+                                            } else {
+                                                regular::FILM_STRIP
+                                            };
                                             let quality = detect_quality_tag(&fi.item);
+                                            let type_tag = if quality.is_none() {
+                                                format_item_type_tag(&fi.item, lang)
+                                            } else {
+                                                None
+                                            };
                                             let meta_tag = format_item_year_rating(&fi.item);
 
                                             let idx = row_cursor;
@@ -889,23 +970,16 @@ pub fn render_command_search(
 
                                             let mut tags: Vec<RightTag<'_>> = Vec::with_capacity(3);
                                             if let Some(q) = quality {
-                                                tags.push(RightTag {
-                                                    text: q,
-                                                    accent: false,
-                                                    boxed: true,
-                                                });
+                                                tags.push(RightTag::chip(q, false));
+                                            } else if let Some(ref t) = type_tag {
+                                                tags.push(RightTag::chip(t.as_str(), false));
                                             }
-                                            tags.push(RightTag {
-                                                text: &fi.server_name,
-                                                accent: is_sel,
-                                                boxed: true,
-                                            });
+                                            tags.push(RightTag::server_chip(
+                                                &fi.server_name,
+                                                is_sel,
+                                            ));
                                             if let Some(ref m) = meta_tag {
-                                                tags.push(RightTag {
-                                                    text: m.as_str(),
-                                                    accent: false,
-                                                    boxed: false,
-                                                });
+                                                tags.push(RightTag::plain(m.as_str()));
                                             }
 
                                             let clicked = render_cmd_row(
@@ -915,7 +989,7 @@ pub fn render_command_search(
                                                 &mut state.selected_index,
                                                 pointer_moved,
                                                 scroll_to_selected,
-                                                regular::INFINITY,
+                                                glyph,
                                                 name,
                                                 &tags,
                                                 true,
@@ -1022,11 +1096,10 @@ pub fn render_command_search(
                                                 let idx = row_cursor;
                                                 row_cursor += 1;
                                                 let is_sel = state.selected_index == idx;
-                                                let tags = [RightTag {
-                                                    text: tr(lang, "筛选矩阵", "Matrix"),
-                                                    accent: is_sel,
-                                                    boxed: true,
-                                                }];
+                                                let tags = [RightTag::chip(
+                                                    tr(lang, "筛选矩阵", "Matrix"),
+                                                    is_sel,
+                                                )];
                                                 if render_cmd_row(
                                                     ui,
                                                     tokens,
@@ -1086,11 +1159,7 @@ pub fn render_command_search(
                                                 let is_sel = state.selected_index == idx;
                                                 let mut tags: Vec<RightTag<'_>> = Vec::new();
                                                 if let Some(ref c) = count_str {
-                                                    tags.push(RightTag {
-                                                        text: c.as_str(),
-                                                        accent: false,
-                                                        boxed: true,
-                                                    });
+                                                    tags.push(RightTag::chip(c.as_str(), false));
                                                 }
                                                 if render_cmd_row(
                                                     ui,
@@ -1134,11 +1203,10 @@ pub fn render_command_search(
                                             let is_sel = state.selected_index == idx;
                                             let mut tags: Vec<RightTag<'_>> = Vec::new();
                                             if is_active_srv {
-                                                tags.push(RightTag {
-                                                    text: tr(lang, "当前", "Active"),
-                                                    accent: true,
-                                                    boxed: true,
-                                                });
+                                                tags.push(RightTag::chip(
+                                                    tr(lang, "当前", "Active"),
+                                                    true,
+                                                ));
                                             }
                                             if render_cmd_row(
                                                 ui,
@@ -1497,8 +1565,25 @@ mod tests {
             ]
         });
         assert_eq!(detect_quality_tag(&dv), Some("4K DV"));
-        assert_eq!(format_item_type_tag(&dv).as_deref(), Some("Movie"));
+        assert_eq!(
+            format_item_type_tag(&dv, UiLang::En).as_deref(),
+            Some("Movie")
+        );
+        assert_eq!(
+            format_item_type_tag(&dv, UiLang::Zh).as_deref(),
+            Some("电影")
+        );
         assert_eq!(format_item_year_rating(&dv).as_deref(), Some("2024 · ★ 9.4"));
+
+        let series = json!({ "Type": "Series" });
+        assert_eq!(
+            format_item_type_tag(&series, UiLang::Zh).as_deref(),
+            Some("剧集")
+        );
+        assert_eq!(
+            format_item_type_tag(&series, UiLang::En).as_deref(),
+            Some("Series")
+        );
 
         let hdr = json!({
             "Type": "Episode",
@@ -1509,7 +1594,10 @@ mod tests {
             ]
         });
         assert_eq!(detect_quality_tag(&hdr), Some("4K HDR"));
-        assert_eq!(format_item_type_tag(&hdr).as_deref(), Some("S02E05"));
+        assert_eq!(
+            format_item_type_tag(&hdr, UiLang::Zh).as_deref(),
+            Some("S02E05")
+        );
 
         let fhd = json!({
             "MediaSources": [
@@ -1517,5 +1605,101 @@ mod tests {
             ]
         });
         assert_eq!(detect_quality_tag(&fhd), Some("1080P"));
+    }
+
+    #[test]
+    fn rating_tag_is_never_truncated_at_standard_modal_width() {
+        let ctx = egui::Context::default();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let servers = sample_servers();
+        let views = sample_views();
+        let mut st = CommandSearchState::default();
+        st.open_palette();
+        st.query = "绝命毒师".into();
+        st.last_dispatched_query = "绝命毒师".into();
+        st.current_results = vec![json!({
+            "Id": "s-1",
+            "Name": "绝命毒师",
+            "Type": "Series",
+            "ProductionYear": 2008,
+            "CommunityRating": 9.5,
+        })];
+        st.federated_results = vec![FederatedItem {
+            server_id: "srv-2".into(),
+            server_name: "UHD".into(),
+            item: json!({
+                "Id": "m-2",
+                "Name": "绝命海拔",
+                "Type": "Movie",
+                "ProductionYear": 2015,
+                "CommunityRating": 7.1,
+                "MediaStreams": [
+                    { "Type": "Video", "Width": 3840, "Height": 2160, "VideoRangeType": "HDR10" }
+                ]
+            }),
+        }];
+
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = render_command_search(
+                ui.ctx(),
+                &tokens,
+                UiLang::Zh,
+                &mut st,
+                &servers,
+                Some("srv-1"),
+                &views,
+            );
+        });
+        out.textures_delta.clear();
+        // Second pass ensures ScrollArea / Area layout has settled.
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = render_command_search(
+                ui.ctx(),
+                &tokens,
+                UiLang::Zh,
+                &mut st,
+                &servers,
+                Some("srv-1"),
+                &views,
+            );
+        });
+        out.textures_delta.clear();
+
+        fn collect_texts(shape: &egui::epaint::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => acc.push(ts.galley.text().to_string()),
+                egui::epaint::Shape::Vec(list) => {
+                    for s in list {
+                        collect_texts(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "2008 · ★ 9.5"),
+            "expected full unclipped rating '2008 · ★ 9.5', got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "2015 · ★ 7.1"),
+            "expected full unclipped rating '2015 · ★ 7.1', got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "剧集"),
+            "expected localized '剧集' chip in Zh mode, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Series"),
+            "English 'Series' chip should not leak in Zh mode: {texts:?}"
+        );
     }
 }

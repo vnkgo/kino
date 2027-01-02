@@ -320,21 +320,28 @@ fn render_route_row(
     ));
 
     if ui.is_rect_visible(rect) {
+        let liquid_glass = tokens.mode.is_dark() && tokens.glass_strong_tint.a() < 220;
         let bg = if line.is_current {
             tokens.surface_high
         } else {
             tokens.surface.lerp_to_gamma(tokens.surface_high, hover_t)
         };
-        let border = if line.is_current {
-            tokens.primary
+        let border = if liquid_glass {
+            if line.is_current {
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 64))
+            } else {
+                Stroke::NONE
+            }
+        } else if line.is_current {
+            Stroke::new(1.0, tokens.primary)
         } else {
-            tokens.border.lerp_to_gamma(tokens.border_strong, hover_t)
+            Stroke::new(1.0, tokens.border.lerp_to_gamma(tokens.border_strong, hover_t))
         };
         ui.painter().rect(
             rect,
             CornerRadius::same(10),
             bg,
-            Stroke::new(1.0, border),
+            border,
             StrokeKind::Inside,
         );
 

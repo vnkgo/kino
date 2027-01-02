@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +20,8 @@ pub struct TestMpvState {
     pub secondary_sid: Option<i64>,
     pub sub_text: String,
     pub secondary_sub_text: String,
+    #[serde(default)]
+    pub hwdec_current: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -48,6 +51,8 @@ pub struct SanitizedTestState {
     pub detail_item_id: Option<String>,
     pub detail_loaded: bool,
     pub mpv_running: bool,
+    #[serde(default)]
+    pub mpv_backend: String,
     pub mpv_state: TestMpvState,
     pub hwnd_rects: TestHwndRects,
     pub frame_count: u64,
@@ -59,6 +64,8 @@ pub struct SanitizedTestState {
     pub settings_open: bool,
     #[serde(default)]
     pub episodes_drawer_open: bool,
+    #[serde(default)]
+    pub sidebar_drawer_open: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +140,7 @@ pub struct TestDriverHandle {
     state_snapshot: Arc<Mutex<SanitizedTestState>>,
     action_queue: Arc<Mutex<VecDeque<PendingTestAction>>>,
     repaint_cb: Arc<Mutex<Option<egui::Context>>>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl Default for TestDriverHandle {
@@ -147,7 +155,13 @@ impl TestDriverHandle {
             state_snapshot: Arc::new(Mutex::new(SanitizedTestState::default())),
             action_queue: Arc::new(Mutex::new(VecDeque::new())),
             repaint_cb: Arc::new(Mutex::new(None)),
+            enabled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
 
     pub fn set_egui_ctx(&self, ctx: egui::Context) {
@@ -220,6 +234,7 @@ impl TestDriverHandle {
             return;
         }
 
+        self.enabled.store(true, Ordering::Release);
         let handle = self.clone();
         rt.spawn(async move {
             let listener = match TcpListener::bind(addr).await {
@@ -455,7 +470,11 @@ mod tests {
             detail_item_id: None,
             detail_loaded: false,
             mpv_running: false,
-            mpv_state: TestMpvState::default(),
+            mpv_backend: "libmpv-opengl".into(),
+            mpv_state: TestMpvState {
+                hwdec_current: "d3d11va".into(),
+                ..Default::default()
+            },
             hwnd_rects: TestHwndRects::default(),
             frame_count: 10,
             rss_bytes: 42_000_000,
@@ -464,6 +483,7 @@ mod tests {
             popout_mpv: false,
             settings_open: true,
             episodes_drawer_open: true,
+            sidebar_drawer_open: true,
         };
         let s = serde_json::to_string(&st).unwrap();
         assert!(!s.contains("accessToken"));
@@ -474,6 +494,9 @@ mod tests {
         assert!(s.contains("\"activePingMs\":42"));
         assert!(s.contains("\"settingsOpen\":true"));
         assert!(s.contains("\"episodesDrawerOpen\":true"));
+        assert!(s.contains("\"sidebarDrawerOpen\":true"));
+        assert!(s.contains("\"mpvBackend\":\"libmpv-opengl\""));
+        assert!(s.contains("\"hwdecCurrent\":\"d3d11va\""));
     }
 
     #[test]
@@ -512,6 +535,31 @@ mod tests {
         let p_ep: TestActionPayload =
             serde_json::from_str(r#"{"action":"open_episodes_drawer","drawer":true}"#).unwrap();
         assert_eq!(p_ep.drawer, Some(true));
+
+        let p_more: TestActionPayload =
+            serde_json::from_str(r#"{"action":"open_more_menu","open":true}"#).unwrap();
+        assert_eq!(p_more.action, "open_more_menu");
+        assert_eq!(p_more.open, Some(true));
+
+        let p_vc: TestActionPayload =
+            serde_json::from_str(r#"{"action":"open_video_controls","open":false}"#).unwrap();
+        assert_eq!(p_vc.action, "open_video_controls");
+        assert_eq!(p_vc.open, Some(false));
+
+        let p_stats: TestActionPayload =
+            serde_json::from_str(r#"{"action":"toggle_stats","open":true}"#).unwrap();
+        assert_eq!(p_stats.action, "toggle_stats");
+        assert_eq!(p_stats.open, Some(true));
+
+        let p_sb_drawer: TestActionPayload =
+            serde_json::from_str(r#"{"action":"set_sidebar_drawer","open":true}"#).unwrap();
+        assert_eq!(p_sb_drawer.action, "set_sidebar_drawer");
+        assert_eq!(p_sb_drawer.open, Some(true));
+
+        let p_preplay: TestActionPayload =
+            serde_json::from_str(r#"{"action":"set_preplay_expanded","open":true}"#).unwrap();
+        assert_eq!(p_preplay.action, "set_preplay_expanded");
+        assert_eq!(p_preplay.open, Some(true));
     }
 
     #[tokio::test]

@@ -485,7 +485,7 @@ pub fn render_library_view(
                         tr(lang, "搜索与筛选", "Search & Filter").to_string()
                     };
 
-                    ui.label(typography::display_lg(heading, narrow, tokens.text));
+                    ui.label(typography::headline_lg(heading, tokens.text));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let scope_label = match state.server_scope {
@@ -508,7 +508,7 @@ pub fn render_library_view(
                             "lib_server_scope",
                             &scope_label,
                             if narrow { 176.0 } else { 212.0 },
-                            34.0,
+                            30.0,
                             false,
                             tokens,
                             |ui| {

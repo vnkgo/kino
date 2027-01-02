@@ -8,11 +8,11 @@ The project interacts with or bundles the following third-party open-source comp
 - **Project**: https://github.com/bloc97/Anime4K
 - **License**: MIT License
 
-## mpv Media Player (`resources/mpv/mpv.exe`, bundled in Windows Release builds only)
+## mpv & libmpv Runtime (`resources/mpv/mpv.exe`, `resources/mpv/libmpv-2.dll`, bundled in Windows Release builds only)
 - **Project**: https://mpv.io / https://github.com/mpv-player/mpv
 - **Windows Builds**: https://github.com/shinchiro/mpv-winbuild-cmake
-- **License**: GPLv2+ / LGPLv2.1+ (depending on build flags; `shinchiro/mpv-winbuild-cmake` builds include GPL components and are distributed as GPLv3-compatible standalone executables).
-- **Integration**: Kino launches `mpv.exe` as an independent external child process and communicates over Win32 window hosting (`--wid`) and JSON IPC (`\\.\pipe\...`). Kino does not link `libmpv` directly.
+- **License**: GPLv2+ / LGPLv2.1+ (`shinchiro/mpv-winbuild-cmake` Windows binaries include GPLv3-enabled codecs/filters; when distributed together in a prebuilt release archive, the combined binary distribution is provided under GPLv3 compatibility with Kino's complete MIT-licensed source code published in this repository).
+- **Integration**: Kino dynamically probes `libmpv-2.dll` at runtime via Win32 `LoadLibraryW` for OpenGL FBO rendering, and automatically falls back to spawning `mpv.exe` as an external child process over `--wid` and JSON IPC (`\\.\pipe\...`) when `libmpv-2.dll` is absent.
 
 ## Major Rust Crates
 - **eframe / egui / egui_extras**: MIT OR Apache-2.0 (https://github.com/emilk/egui)
@@ -22,3 +22,7 @@ The project interacts with or bundles the following third-party open-source comp
 ## LLVM libunwind (`libunwind.dll`, included only in LLVM-MinGW portable builds)
 - **Project**: https://llvm.org
 - **License**: Apache-2.0 WITH LLVM-exception
+
+## Documentation Preview Artwork (`docs/screenshots/*.png`)
+- **Source**: Blender Studio / Blender Foundation Open Movies (https://studio.blender.org/films/ & Wikimedia Commons)
+- **Works Featured**: *Spring* (2019, CC BY 4.0), *Tears of Steel* (2012, CC BY 3.0), *Cosmos Laundromat* (2015, CC BY 4.0), *Sintel* (2010, CC BY 3.0), *Big Buck Bunny* (2008, CC BY 3.0), and *Elephants Dream* (2006, CC BY 2.5).

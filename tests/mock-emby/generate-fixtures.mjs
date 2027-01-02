@@ -89,6 +89,117 @@ function createGradientPng(width, height, topRgb, bottomRgb, accentRgb) {
   ]);
 }
 
+const VECTOR_GLYPHS = {
+  A: [[0.08, 1.0, 0.5, 0.0], [0.5, 0.0, 0.92, 1.0], [0.22, 0.64, 0.78, 0.64]],
+  B: [[0.12, 0.0, 0.12, 1.0], [0.12, 0.0, 0.72, 0.0], [0.72, 0.0, 0.88, 0.14], [0.88, 0.14, 0.88, 0.36], [0.88, 0.36, 0.72, 0.48], [0.12, 0.48, 0.76, 0.48], [0.76, 0.48, 0.9, 0.62], [0.9, 0.62, 0.9, 0.86], [0.9, 0.86, 0.74, 1.0], [0.12, 1.0, 0.74, 1.0]],
+  D: [[0.12, 0.0, 0.12, 1.0], [0.12, 0.0, 0.62, 0.0], [0.62, 0.0, 0.88, 0.25], [0.88, 0.25, 0.88, 0.75], [0.88, 0.75, 0.62, 1.0], [0.12, 1.0, 0.62, 1.0]],
+  E: [[0.14, 0.0, 0.14, 1.0], [0.14, 0.0, 0.88, 0.0], [0.14, 0.5, 0.74, 0.5], [0.14, 1.0, 0.88, 1.0]],
+  G: [[0.84, 0.18, 0.68, 0.0], [0.68, 0.0, 0.3, 0.0], [0.3, 0.0, 0.12, 0.22], [0.12, 0.22, 0.12, 0.78], [0.12, 0.78, 0.3, 1.0], [0.3, 1.0, 0.74, 1.0], [0.74, 1.0, 0.88, 0.8], [0.88, 0.8, 0.88, 0.52], [0.54, 0.52, 0.88, 0.52]],
+  I: [[0.5, 0.0, 0.5, 1.0], [0.24, 0.0, 0.76, 0.0], [0.24, 1.0, 0.76, 1.0]],
+  L: [[0.16, 0.0, 0.16, 1.0], [0.16, 1.0, 0.88, 1.0]],
+  N: [[0.14, 1.0, 0.14, 0.0], [0.14, 0.0, 0.86, 1.0], [0.86, 1.0, 0.86, 0.0]],
+  O: [[0.3, 0.0, 0.7, 0.0], [0.7, 0.0, 0.88, 0.22], [0.88, 0.22, 0.88, 0.78], [0.88, 0.78, 0.7, 1.0], [0.7, 1.0, 0.3, 1.0], [0.3, 1.0, 0.12, 0.78], [0.12, 0.78, 0.12, 0.22], [0.12, 0.22, 0.3, 0.0]],
+  R: [[0.14, 0.0, 0.14, 1.0], [0.14, 0.0, 0.72, 0.0], [0.72, 0.0, 0.88, 0.15], [0.88, 0.15, 0.88, 0.36], [0.88, 0.36, 0.72, 0.5], [0.14, 0.5, 0.72, 0.5], [0.54, 0.5, 0.88, 1.0]],
+  S: [[0.84, 0.16, 0.68, 0.0], [0.68, 0.0, 0.28, 0.0], [0.28, 0.0, 0.12, 0.18], [0.12, 0.18, 0.12, 0.36], [0.12, 0.36, 0.32, 0.48], [0.32, 0.48, 0.7, 0.54], [0.7, 0.54, 0.88, 0.68], [0.88, 0.68, 0.88, 0.84], [0.88, 0.84, 0.7, 1.0], [0.7, 1.0, 0.28, 1.0], [0.28, 1.0, 0.12, 0.84]],
+  T: [[0.08, 0.0, 0.92, 0.0], [0.5, 0.0, 0.5, 1.0]],
+  U: [[0.14, 0.0, 0.14, 0.78], [0.14, 0.78, 0.3, 1.0], [0.3, 1.0, 0.7, 1.0], [0.7, 1.0, 0.86, 0.78], [0.86, 0.78, 0.86, 0.0]],
+  V: [[0.08, 0.0, 0.5, 1.0], [0.5, 1.0, 0.92, 0.0]],
+  "0": [[0.3, 0.0, 0.7, 0.0], [0.7, 0.0, 0.88, 0.22], [0.88, 0.22, 0.88, 0.78], [0.88, 0.78, 0.7, 1.0], [0.7, 1.0, 0.3, 1.0], [0.3, 1.0, 0.12, 0.78], [0.12, 0.78, 0.12, 0.22], [0.12, 0.22, 0.3, 0.0], [0.22, 0.8, 0.78, 0.2]],
+  "2": [[0.14, 0.22, 0.3, 0.0], [0.3, 0.0, 0.72, 0.0], [0.72, 0.0, 0.88, 0.18], [0.88, 0.18, 0.88, 0.38], [0.88, 0.38, 0.12, 1.0], [0.12, 1.0, 0.88, 1.0]],
+  "4": [[0.72, 0.0, 0.72, 1.0], [0.72, 0.0, 0.12, 0.68], [0.12, 0.68, 0.9, 0.68]],
+  "9": [[0.86, 0.34, 0.7, 0.52], [0.7, 0.52, 0.28, 0.52], [0.28, 0.52, 0.12, 0.34], [0.12, 0.34, 0.12, 0.16], [0.12, 0.16, 0.3, 0.0], [0.3, 0.0, 0.7, 0.0], [0.7, 0.0, 0.86, 0.18], [0.86, 0.18, 0.86, 0.82], [0.86, 0.82, 0.7, 1.0], [0.7, 1.0, 0.25, 1.0]],
+};
+
+function distToSegment(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function createLogoPng(width, height, title, subtitle) {
+  const raw = Buffer.alloc(height * (1 + width * 4), 0);
+  for (let y = 0; y < height; y++) {
+    raw[y * (1 + width * 4)] = 0; // filter None
+  }
+
+  const segments = [];
+  const addTextLine = (text, startX, startY, charW, charH, gap, strokeRadius) => {
+    let cx = startX;
+    for (const ch of text) {
+      if (ch === " ") {
+        cx += charW * 0.65 + gap;
+        continue;
+      }
+      const segs = VECTOR_GLYPHS[ch];
+      if (segs) {
+        for (const [x1, y1, x2, y2] of segs) {
+          segments.push([
+            cx + x1 * charW,
+            startY + y1 * charH,
+            cx + x2 * charW,
+            startY + y2 * charH,
+            strokeRadius,
+          ]);
+        }
+      }
+      cx += charW + gap;
+    }
+    return cx - gap;
+  };
+
+  const titleEndX = addTextLine(title, 20, 20, 32, 62, 12, 3.6);
+  // Sleek thin silver divider rule
+  segments.push([20, 98, Math.min(width - 20, titleEndX), 98, 1.4]);
+  addTextLine(subtitle, 22, 114, 15, 26, 7, 2.0);
+
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + width * 4);
+    const ty = y / Math.max(1, height - 1);
+    for (let x = 0; x < width; x++) {
+      let maxCov = 0;
+      for (let i = 0; i < segments.length; i++) {
+        const [x1, y1, x2, y2, radius] = segments[i];
+        const minX = Math.min(x1, x2) - radius - 2;
+        const maxX = Math.max(x1, x2) + radius + 2;
+        const minY = Math.min(y1, y2) - radius - 2;
+        const maxY = Math.max(y1, y2) + radius + 2;
+        if (x < minX || x > maxX || y < minY || y > maxY) continue;
+        const d = distToSegment(x, y, x1, y1, x2, y2);
+        const cov = Math.max(0, Math.min(1, 1.0 - (d - radius) / 1.15));
+        if (cov > maxCov) maxCov = cov;
+        if (maxCov >= 1.0) break;
+      }
+      if (maxCov > 0.004) {
+        const pxOff = rowOff + 1 + x * 4;
+        raw[pxOff] = Math.round(248 - 26 * ty);
+        raw[pxOff + 1] = Math.round(248 - 24 * ty);
+        raw[pxOff + 2] = Math.round(252 - 18 * ty);
+        raw[pxOff + 3] = Math.round(maxCov * 255);
+      }
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const compressed = zlib.deflateSync(raw, { level: 6 });
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", compressed),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function checkFfmpeg() {
   try {
     const out = execFileSync("ffmpeg", ["-version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -340,6 +451,19 @@ export function ensureFixtures({ force = false, quiet = false } = {}) {
     const outPath = path.join(FIXTURES_DIR, name);
     if (force || !fs.existsSync(outPath)) {
       fs.writeFileSync(outPath, createGradientPng(w, h, c1, c2, acc));
+      log("Generated", outPath);
+    }
+  }
+
+  // 6. Transparent RGBA PNG logo fixtures
+  const logoSpecs = [
+    ["logo_eva.png", 520, 156, "EVANGELION", "NERV TEST"],
+    ["logo_bladerunner.png", 560, 156, "BLADE RUNNER", "2049"],
+  ];
+  for (const [name, w, h, title, subtitle] of logoSpecs) {
+    const outPath = path.join(FIXTURES_DIR, name);
+    if (force || !fs.existsSync(outPath)) {
+      fs.writeFileSync(outPath, createLogoPng(w, h, title, subtitle));
       log("Generated", outPath);
     }
   }

@@ -1,7 +1,7 @@
 param(
     [switch]$NoShortcut,
     [switch]$Zip,
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -104,6 +104,12 @@ if (Test-Path $outShaders) {
     }
 }
 $mpvSrcRoot = (Resolve-Path (Join-Path $root "resources\mpv")).Path
+foreach ($requiredSrc in @("mpv.exe", "libmpv-2.dll", "d3dcompiler_43.dll")) {
+    $srcPath = Join-Path $mpvSrcRoot $requiredSrc
+    if (-not (Test-Path $srcPath)) {
+        throw "Required mpv asset missing at '$srcPath'. Run 'pwsh -NoProfile -File .\scripts\fetch-mpv.ps1' first."
+    }
+}
 Get-ChildItem -Path $mpvSrcRoot -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($mpvSrcRoot.Length).TrimStart('\', '/')
     Copy-PortableFile $_.FullName (Join-Path (Join-Path $out "resources\mpv") $rel)
@@ -150,6 +156,25 @@ if ($Zip) {
     [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.Encoding]::ASCII)
     Write-Output "PORTABLE_ZIP_READY: $zipPath"
     Write-Output "PORTABLE_ZIP_SHA256: $hash"
+}
+
+# Validate portable bundle completeness before reporting READY
+$requiredBundleFiles = @(
+    $exeDest,
+    (Join-Path $out "resources\mpv\mpv.exe"),
+    (Join-Path $out "resources\mpv\libmpv-2.dll"),
+    (Join-Path $out "resources\mpv\d3dcompiler_43.dll")
+)
+if ($needsUnwind) {
+    $requiredBundleFiles += (Join-Path $out "libunwind.dll")
+}
+$missingBundleFiles = @($requiredBundleFiles | Where-Object { -not (Test-Path $_) })
+if ($missingBundleFiles.Count -gt 0) {
+    throw ("Portable bundle validation failed; missing required file(s): " + ($missingBundleFiles -join ", "))
+}
+$bundledShaders = @(Get-ChildItem -Path (Join-Path $out "resources\mpv\shaders") -Filter "*.glsl" -File -ErrorAction SilentlyContinue)
+if ($bundledShaders.Count -lt 16) {
+    throw "Portable bundle validation failed; expected at least 16 Anime4K .glsl shaders in '$out\resources\mpv\shaders', found $($bundledShaders.Count)."
 }
 
 Get-ChildItem -Recurse $out | Select-Object FullName, Length

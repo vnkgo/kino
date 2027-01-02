@@ -3,6 +3,7 @@ pub mod db;
 pub mod emby;
 pub mod event_bus;
 pub mod http_pool;
+pub mod libmpv_sys;
 pub mod local_media;
 pub mod mpv_engine;
 pub mod store;

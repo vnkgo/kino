@@ -8,13 +8,133 @@ use crate::ui::widgets::{
 };
 use egui::epaint::{CornerRadius, Stroke, StrokeKind};
 use egui::{
-    Align, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Order,
-    Rect, RichText, ScrollArea, Slider, Spinner, Ui, pos2, vec2,
+    Align, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Galley, Id, Key, Layout, Margin,
+    Order, Rect, RichText, ScrollArea, Slider, Spinner, Ui, pos2, vec2,
 };
 use egui_phosphor::regular;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_ACTIVE_DANMAKU: usize = 96;
 const FIXED_DANMAKU_DURATION_SEC: f64 = 3.6;
+const DANMAKU_ACTIVE_WINDOW_SEC: f64 = 13.0;
+const DANMAKU_GALLEY_CACHE_CAP: usize = 256;
+
+#[derive(Clone)]
+struct CachedDanmakuGalley {
+    text: String,
+    fg: Arc<Galley>,
+    outline: Arc<Galley>,
+    last_used_seq: u64,
+}
+
+#[derive(Clone, Default)]
+struct DanmakuGalleyCache {
+    font_size_bits: u32,
+    outline_alpha: u8,
+    ppp_bits: u32,
+    seq: u64,
+    entries: HashMap<(u64, u32, usize), CachedDanmakuGalley>,
+}
+
+impl DanmakuGalleyCache {
+    fn sync_params(&mut self, font_size: f32, outline_alpha: u8, ppp: f32) {
+        let fs_bits = font_size.to_bits();
+        let ppp_bits = ppp.to_bits();
+        if self.font_size_bits != fs_bits
+            || self.outline_alpha != outline_alpha
+            || self.ppp_bits != ppp_bits
+        {
+            self.entries.clear();
+            self.font_size_bits = fs_bits;
+            self.outline_alpha = outline_alpha;
+            self.ppp_bits = ppp_bits;
+        }
+    }
+
+    fn get_or_layout(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font_id: &FontId,
+        color: Color32,
+        outline_color: Color32,
+    ) -> (Arc<Galley>, Arc<Galley>) {
+        self.seq = self.seq.saturating_add(1);
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        let color_u32 = u32::from_le_bytes(color.to_array());
+        let key = (h.finish(), color_u32, text.len());
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.text == text {
+                entry.last_used_seq = self.seq;
+                return (Arc::clone(&entry.fg), Arc::clone(&entry.outline));
+            }
+        }
+
+        if self.entries.len() >= DANMAKU_GALLEY_CACHE_CAP {
+            let cutoff = self.seq.saturating_sub((DANMAKU_GALLEY_CACHE_CAP / 2) as u64);
+            self.entries.retain(|_, v| v.last_used_seq >= cutoff);
+            if self.entries.len() >= DANMAKU_GALLEY_CACHE_CAP {
+                self.entries.clear();
+            }
+        }
+
+        let fg = painter.layout_no_wrap(text.to_string(), font_id.clone(), color);
+        let outline = painter.layout_no_wrap(text.to_string(), font_id.clone(), outline_color);
+        self.entries.insert(
+            key,
+            CachedDanmakuGalley {
+                text: text.to_string(),
+                fg: Arc::clone(&fg),
+                outline: Arc::clone(&outline),
+                last_used_seq: self.seq,
+            },
+        );
+        (fg, outline)
+    }
+}
+
+/// Computes when the UI next needs a repaint for smooth danmaku motion without busy-spinning
+/// at 120Hz during quiet scenes with zero active danmaku on screen.
+pub fn next_danmaku_repaint_delay(
+    current_time_sec: f64,
+    settings: &PlayerSettings,
+    state: &DanmakuLayerState,
+) -> Option<Duration> {
+    if !settings.danmaku_enabled || state.items.is_empty() {
+        return None;
+    }
+    let effective_time = (current_time_sec + settings.danmaku_offset_sec).max(0.0);
+    let window_start = (effective_time - DANMAKU_ACTIVE_WINDOW_SEC).max(0.0);
+    let start_idx = state.items.partition_point(|it| it.time < window_start);
+
+    for item in &state.items[start_idx..] {
+        if item.time > effective_time {
+            if is_mode_allowed(item.mode, settings, state) {
+                let wait_sec = (item.time - effective_time).clamp(0.016, 0.50);
+                return Some(Duration::from_secs_f64(wait_sec));
+            }
+            continue;
+        }
+        if !is_mode_allowed(item.mode, settings, state) {
+            continue;
+        }
+        let age = effective_time - item.time;
+        let max_age = if item.mode == 5 || item.mode == 4 {
+            FIXED_DANMAKU_DURATION_SEC
+        } else {
+            DANMAKU_ACTIVE_WINDOW_SEC
+        };
+        if (0.0..=max_age).contains(&age) {
+            return Some(Duration::ZERO);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DanmakuLayerState {
@@ -131,6 +251,12 @@ pub fn render_danmaku_canvas(
 
     let clipped = painter.with_clip_rect(rect);
     let font_id = FontId::proportional(font_size);
+    let ctx = painter.ctx().clone();
+    let cache_id = Id::unique("danmaku_galley_cache");
+    let mut galley_cache = ctx
+        .data_mut(|d| d.remove_temp::<DanmakuGalleyCache>(cache_id))
+        .unwrap_or_default();
+    galley_cache.sync_params(font_size, outline_alpha, ctx.pixels_per_point());
     let mut drawn = 0usize;
 
     for item in &state.items[start_idx..] {
@@ -181,7 +307,8 @@ pub fn render_danmaku_canvas(
             lanes[chosen_row] = item.time + FIXED_DANMAKU_DURATION_SEC;
 
             let color = parse_hex_color(&item.color, alpha);
-            let galley = clipped.layout_no_wrap(item.text.clone(), font_id.clone(), color);
+            let (galley, outline_galley) =
+                galley_cache.get_or_layout(&clipped, &item.text, &font_id, color, outline_color);
             let text_w = galley.size().x;
             let x = rect.center().x - text_w * 0.5;
             let y = if item.mode == 5 {
@@ -191,8 +318,6 @@ pub fn render_danmaku_canvas(
                 rect.min.y + 62.0 + row_from_bottom as f32 * line_height
             };
 
-            let outline_galley =
-                clipped.layout_no_wrap(item.text.clone(), font_id.clone(), outline_color);
             clipped.galley(pos2(x + 1.3, y + 1.3), outline_galley.clone(), outline_color);
             clipped.galley(pos2(x - 0.9, y - 0.9), outline_galley, outline_color);
             clipped.galley(pos2(x, y), galley, color);
@@ -208,7 +333,8 @@ pub fn render_danmaku_canvas(
             }
 
             let color = parse_hex_color(&item.color, alpha);
-            let galley = clipped.layout_no_wrap(item.text.clone(), font_id.clone(), color);
+            let (galley, outline_galley) =
+                galley_cache.get_or_layout(&clipped, &item.text, &font_id, color, outline_color);
             let text_w = galley.size().x;
             let base_dur =
                 ((rect.width() + text_w) / (165.0 * speed_mult)).clamp(5.5, 11.5) as f64;
@@ -274,14 +400,14 @@ pub fn render_danmaku_canvas(
             }
             let y = rect.min.y + 62.0 + chosen_row as f32 * line_height;
 
-            let outline_galley =
-                clipped.layout_no_wrap(item.text.clone(), font_id.clone(), outline_color);
             clipped.galley(pos2(x + 1.3, y + 1.3), outline_galley.clone(), outline_color);
             clipped.galley(pos2(x - 0.9, y - 0.9), outline_galley, outline_color);
             clipped.galley(pos2(x, y), galley, color);
             drawn += 1;
         }
     }
+
+    ctx.data_mut(|d| d.insert_temp(cache_id, galley_cache));
 }
 
 fn apply_cinepulse_control_visuals(ui: &mut Ui, tokens: &ThemeTokens) {
@@ -916,17 +1042,26 @@ pub fn render_danmaku_drawer_in_rect(
                                         );
                                         if ui.is_rect_visible(row_rect) {
                                             let p = ui.painter();
+                                            let liquid_glass = tokens.mode.is_dark()
+                                                && tokens.glass_strong_tint.a() < 220;
                                             let bg = tokens
                                                 .surface
                                                 .lerp_to_gamma(tokens.surface_high, hover_t);
-                                            let border = tokens
-                                                .border
-                                                .lerp_to_gamma(tokens.border_strong, hover_t);
+                                            let border = if liquid_glass {
+                                                Stroke::NONE
+                                            } else {
+                                                Stroke::new(
+                                                    1.0,
+                                                    tokens
+                                                        .border
+                                                        .lerp_to_gamma(tokens.border_strong, hover_t),
+                                                )
+                                            };
                                             p.rect(
                                                 row_rect,
                                                 CornerRadius::same(radii::MD as u8),
                                                 bg,
-                                                Stroke::new(1.0, border),
+                                                border,
                                                 StrokeKind::Inside,
                                             );
                                             let max_w = (row_rect.width() - 20.0).max(40.0);
@@ -1177,5 +1312,52 @@ mod tests {
             "secondary viewport must render danmaku drawer text"
         );
         assert!(!sec_shapes.iter().any(|cs| has_callback(&cs.shape)));
+    }
+
+    #[test]
+    fn next_danmaku_repaint_delay_distinguishes_active_quiet_and_disabled() {
+        let mut settings = PlayerSettings::default();
+        settings.danmaku_enabled = true;
+        let state = DanmakuLayerState {
+            items: vec![
+                DanmakuItem {
+                    time: 10.0,
+                    mode: 1,
+                    color: "#FFFFFF".to_string(),
+                    text: "第一条滚动弹幕".to_string(),
+                },
+                DanmakuItem {
+                    time: 40.0,
+                    mode: 5,
+                    color: "#FFD700".to_string(),
+                    text: "顶部弹幕".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Quiet before first danmaku -> scheduled wait, never busy-spin ZERO
+        let before = next_danmaku_repaint_delay(5.0, &settings, &state);
+        assert!(
+            matches!(before, Some(d) if d > Duration::ZERO && d <= Duration::from_millis(500)),
+            "quiet scene before danmaku should sleep instead of busy-spinning: {before:?}"
+        );
+
+        // Active scrolling danmaku in window -> immediate 120Hz frame
+        assert_eq!(
+            next_danmaku_repaint_delay(12.0, &settings, &state),
+            Some(Duration::ZERO)
+        );
+
+        // Quiet gap between t=25 and t=40 -> scheduled wait
+        let gap = next_danmaku_repaint_delay(28.0, &settings, &state);
+        assert!(matches!(gap, Some(d) if d > Duration::ZERO));
+
+        // Past all danmaku -> None (zero idle repaints)
+        assert_eq!(next_danmaku_repaint_delay(60.0, &settings, &state), None);
+
+        // Disabled -> None
+        settings.danmaku_enabled = false;
+        assert_eq!(next_danmaku_repaint_delay(12.0, &settings, &state), None);
     }
 }

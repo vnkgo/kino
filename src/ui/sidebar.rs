@@ -19,8 +19,8 @@ pub const SIDEBAR_DESKTOP_BREAKPOINT: f32 = 1024.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SidebarMode {
-    #[default]
     Pinned,
+    #[default]
     Hover,
     Collapsed,
 }
@@ -31,7 +31,7 @@ impl SidebarMode {
             "pinned" => Self::Pinned,
             "collapsed" => Self::Collapsed,
             "hover" => Self::Hover,
-            _ => Self::Pinned,
+            _ => Self::Hover,
         }
     }
 
@@ -573,7 +573,6 @@ fn render_expanded_sidebar_contents(
     state: &mut SidebarState,
     input: &SidebarInput<'_>,
     total_h: f32,
-    is_narrow_drawer: bool,
 ) -> SidebarAction {
     let mut action = SidebarAction::None;
     let mut any_menu_open_id: Option<String> = None;
@@ -587,7 +586,7 @@ fn render_expanded_sidebar_contents(
         // 1. Brand Header: 32x32 monochrome rounded play badge + Kino (18px bold) + controls
         let header_w = ui.available_width();
         let (header_rect, _) = ui.allocate_exact_size(vec2(header_w, 34.0), Sense::hover());
-        let controls_w = if is_narrow_drawer { 30.0 } else { 60.0 };
+        let controls_w = 60.0;
         let brand_rect = Rect::from_min_max(
             header_rect.min,
             pos2(
@@ -643,7 +642,7 @@ fn render_expanded_sidebar_contents(
         );
         ctrl_ui.spacing_mut().item_spacing.x = 2.0;
 
-        if is_narrow_drawer {
+        if state.drawer_open {
             if overlay_header_icon_btn(
                 &mut ctrl_ui,
                 tokens,
@@ -654,39 +653,40 @@ fn render_expanded_sidebar_contents(
             .clicked()
             {
                 state.drawer_open = false;
+                if state.mode == SidebarMode::Pinned {
+                    action = SidebarAction::SetMode(SidebarMode::Hover);
+                }
             }
+        } else if overlay_header_icon_btn(
+            &mut ctrl_ui,
+            tokens,
+            regular::SIDEBAR,
+            false,
+            tr(input.lang, "收起并锁定窄栏", "Lock collapsed"),
+        )
+        .clicked()
+        {
+            action = SidebarAction::SetMode(SidebarMode::Collapsed);
+        }
+
+        let is_pinned = state.mode == SidebarMode::Pinned;
+        let pin_glyph = if is_pinned {
+            regular::PUSH_PIN
         } else {
-            if overlay_header_icon_btn(
-                &mut ctrl_ui,
-                tokens,
-                regular::SIDEBAR,
-                false,
-                tr(input.lang, "收起并锁定窄栏", "Lock collapsed"),
-            )
-            .clicked()
-            {
-                action = SidebarAction::SetMode(SidebarMode::Collapsed);
-            }
-            let is_pinned = state.mode == SidebarMode::Pinned;
-            let pin_glyph = if is_pinned {
-                regular::PUSH_PIN
+            regular::PUSH_PIN_SLASH
+        };
+        let pin_tip = if is_pinned {
+            tr(input.lang, "取消固定侧栏", "Unpin sidebar")
+        } else {
+            tr(input.lang, "固定展开侧栏", "Pin sidebar open")
+        };
+        if overlay_header_icon_btn(&mut ctrl_ui, tokens, pin_glyph, is_pinned, pin_tip).clicked() {
+            state.drawer_open = false;
+            action = SidebarAction::SetMode(if is_pinned {
+                SidebarMode::Hover
             } else {
-                regular::PUSH_PIN_SLASH
-            };
-            let pin_tip = if is_pinned {
-                tr(input.lang, "取消固定侧栏", "Unpin sidebar")
-            } else {
-                tr(input.lang, "固定展开侧栏", "Pin sidebar open")
-            };
-            if overlay_header_icon_btn(&mut ctrl_ui, tokens, pin_glyph, is_pinned, pin_tip)
-                .clicked()
-            {
-                action = SidebarAction::SetMode(if is_pinned {
-                    SidebarMode::Hover
-                } else {
-                    SidebarMode::Pinned
-                });
-            }
+                SidebarMode::Pinned
+            });
         }
 
         ui.add_space(4.0);
@@ -1236,11 +1236,11 @@ fn render_collapsed_rail(
     (action, rail_rect_out, rail_hovered)
 }
 
-/// Render the CinePulse desktop sidebar:
-/// - `Pinned` at `>= 1024px`: persistent frosted `240px` left panel + `1px` `tokens.border` hairline.
-/// - `Pinned` at `< 1024px`: snaps immediately to `60px` frosted rail + optional `240px` `Order::Foreground` frosted drawer when `drawer_open == true`.
-/// - `Hover`: `60px` frosted rail + `240px` frosted overlay on hover.
-/// - `Collapsed`: `60px` frosted rail only (unless `drawer_open == true`).
+/// Render the Kino non-reflowing desktop sidebar:
+/// - Always keeps a persistent `60px` frosted icon rail (`SIDEBAR_RAIL_WIDTH`) on the left from `y=0`
+///   to bottom so `CentralPanel` NEVER reflows across `Hover`, `Collapsed`, or `Pinned`.
+/// - When expanded (`state.drawer_open`, `SidebarMode::Pinned`, or `SidebarMode::Hover` hovered),
+///   renders the `240px` frosted drawer (`SIDEBAR_OVERLAY_WIDTH`) as `Order::Foreground` overlay at `x=0..240`.
 pub fn render_sidebar(
     ctx: &Context,
     ui: &mut Ui,
@@ -1248,82 +1248,13 @@ pub fn render_sidebar(
     state: &mut SidebarState,
     input: &SidebarInput<'_>,
 ) -> SidebarAction {
-    let viewport_w = ctx.content_rect().width();
-    let is_narrow = viewport_w < SIDEBAR_DESKTOP_BREAKPOINT;
     let on_opaque_canvas = ctx.viewport_id() == ViewportId::ROOT;
 
-    // Responsive `< 1024px` collapse snaps immediately to `60px` rail;
-    // manual desktop `Pinned <-> Collapsed` eases smoothly over `0.18s`.
-    let pinned_t = if is_narrow {
-        0.0
-    } else {
-        ease_out_cubic(ctx.animate_bool_with_time(
-            Id::unique("sidebar_pinned_width"),
-            state.mode == SidebarMode::Pinned,
-            0.18,
-        ))
-    };
-
-    if !is_narrow
-        && (state.mode == SidebarMode::Pinned
-            || (state.mode == SidebarMode::Collapsed && pinned_t > 0.01))
-    {
-        state.drawer_open = false;
-        let screen_h = ctx.content_rect().height().max(320.0);
-        let current_panel_w =
-            SIDEBAR_RAIL_WIDTH + (SIDEBAR_OVERLAY_WIDTH - SIDEBAR_RAIL_WIDTH) * pinned_t;
-        let mut action = SidebarAction::None;
-
-        let panel_resp = Panel::left("sidebar_rail")
-            .exact_size(current_panel_w)
-            .resizable(false)
-            .frame(Frame::NONE.inner_margin(Margin::symmetric(12, 12)))
-            .show(ui, |ui| {
-                let full_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(current_panel_w, screen_h));
-                ui.set_clip_rect(full_rect);
-                paint_frosted_backdrop(
-                    ui,
-                    full_rect,
-                    0.0,
-                    tokens.sidebar_frosted_tint,
-                    tokens.specular_rim,
-                    DEFAULT_GLASS_SATURATION,
-                    on_opaque_canvas,
-                );
-                action = render_expanded_sidebar_contents(
-                    ui,
-                    tokens,
-                    state,
-                    input,
-                    screen_h,
-                    false,
-                );
-            });
-
-        let panel_rect = Rect::from_min_size(
-            panel_resp.response.rect.min,
-            vec2(current_panel_w, panel_resp.response.rect.height()),
-        );
-        if ui.is_rect_visible(panel_rect) {
-            ui.painter().line_segment(
-                [
-                    pos2(panel_rect.max.x - 0.5, panel_rect.min.y),
-                    pos2(panel_rect.max.x - 0.5, panel_rect.max.y),
-                ],
-                Stroke::new(1.0, tokens.border),
-            );
-        }
-        ctx.data_mut(|d| {
-            d.insert_temp(Id::unique("sidebar_overlay_last_rect"), panel_rect);
-        });
-        return action;
-    }
-
-    // 1. Fixed 60px Left Rail
+    // 1. Persistent Fixed 60px Left Rail (zero grid reflow across all modes)
     let (mut action, rail_rect_out, rail_hovered) =
         render_collapsed_rail(ui, tokens, state, input);
 
-    // 2. Floating 240px Overlay / Drawer
+    // 2. Non-reflowing 240px Overlay Drawer (`Order::Foreground`)
     let overlay_rect_last = ctx.data_mut(|d| {
         d.get_temp::<Rect>(Id::unique("sidebar_overlay_last_rect"))
             .unwrap_or(rail_rect_out)
@@ -1333,21 +1264,23 @@ pub fn render_sidebar(
             .pointer_hover_pos()
             .is_some_and(|p| overlay_rect_last.contains(p));
 
-    if state.drawer_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+    let is_pinned = state.mode == SidebarMode::Pinned;
+    let is_drawer_mode = state.drawer_open;
+
+    if (is_drawer_mode || is_pinned)
+        && state.hovered_server_menu_id.is_none()
+        && ctx.input(|i| i.key_pressed(Key::Escape))
+    {
         state.drawer_open = false;
+        if is_pinned {
+            action = SidebarAction::SetMode(SidebarMode::Hover);
+        }
     }
 
-    let is_drawer_mode = state.drawer_open;
-    let target_open = if is_drawer_mode {
-        true
-    } else {
-        match state.mode {
-            SidebarMode::Hover => {
-                rail_hovered || overlay_hovered || state.hovered_server_menu_id.is_some()
-            }
-            SidebarMode::Pinned | SidebarMode::Collapsed => false,
-        }
-    };
+    let target_open = state.drawer_open
+        || matches!(state.mode, SidebarMode::Pinned)
+        || (state.mode == SidebarMode::Hover
+            && (rail_hovered || overlay_hovered || state.hovered_server_menu_id.is_some()));
 
     let anim_t = ease_out_cubic(ctx.animate_bool_with_time(
         Id::unique("sidebar_overlay_open"),
@@ -1359,9 +1292,19 @@ pub fn render_sidebar(
         state.hovered_server_menu_id = None;
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("sidebar_overlay_last_rect"), rail_rect_out);
+            d.remove::<u64>(Id::unique("sidebar_overlay_opened_frame"));
         });
         return action;
     }
+
+    let current_frame = ctx.cumulative_pass_nr();
+    let opened_frame = ctx.data_mut(|d| {
+        *d.get_temp_mut_or_insert_with(
+            Id::unique("sidebar_overlay_opened_frame"),
+            || current_frame,
+        )
+    });
+    let just_opened = current_frame <= opened_frame.saturating_add(1);
 
     let current_width =
         SIDEBAR_RAIL_WIDTH + (SIDEBAR_OVERLAY_WIDTH - SIDEBAR_RAIL_WIDTH) * anim_t;
@@ -1390,6 +1333,9 @@ pub fn render_sidebar(
                     }
                     if resp.clicked() {
                         state.drawer_open = false;
+                        if is_pinned {
+                            action = SidebarAction::SetMode(SidebarMode::Hover);
+                        }
                     }
                 });
         }
@@ -1426,19 +1372,24 @@ pub fn render_sidebar(
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(12, 12))
                 .show(ui, |ui| {
-                    let overlay_act = render_expanded_sidebar_contents(
-                        ui,
-                        tokens,
-                        state,
-                        input,
-                        screen_h,
-                        is_drawer_mode,
-                    );
+                    let overlay_act =
+                        render_expanded_sidebar_contents(ui, tokens, state, input, screen_h);
                     if overlay_act != SidebarAction::None {
                         action = overlay_act;
                     }
                 });
         });
+
+    if !is_drawer_mode
+        && is_pinned
+        && !just_opened
+        && anim_t > 0.95
+        && action == SidebarAction::None
+        && state.hovered_server_menu_id.is_none()
+        && area_resp.response.clicked_elsewhere()
+    {
+        action = SidebarAction::SetMode(SidebarMode::Hover);
+    }
 
     if is_drawer_mode
         && matches!(
@@ -1814,7 +1765,16 @@ mod tests {
     }
 
     #[test]
-    fn desktop_240px_labels_and_narrow_960px_drawer_behavior() {
+    fn default_sidebar_mode_is_hover_and_pinned_remains_supported() {
+        assert_eq!(SidebarMode::default(), SidebarMode::Hover);
+        assert_eq!(SidebarMode::from_pref_str("hover"), SidebarMode::Hover);
+        assert_eq!(SidebarMode::from_pref_str("pinned"), SidebarMode::Pinned);
+        assert_eq!(SidebarMode::from_pref_str("collapsed"), SidebarMode::Collapsed);
+        assert_eq!(SidebarMode::from_pref_str("unknown"), SidebarMode::Hover);
+    }
+
+    #[test]
+    fn non_reflowing_overlay_keeps_central_panel_at_60px_across_all_modes() {
         let ctx = Context::default();
         let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
         let servers = sample_servers();
@@ -1825,7 +1785,8 @@ mod tests {
             drawer_open: false,
         };
 
-        // 1. Desktop 1280px: persistent 240px sidebar, "Kino", "播放器设置", omitted badge when None
+        // 1. Desktop 1280px with Pinned: CentralPanel MUST stay at x=60 (zero reflow!),
+        // while 240px overlay drawer renders "Kino", "未观看", "播放器设置" over Order::Foreground.
         let input_none = SidebarInput {
             servers: &servers,
             active_server_id: Some("srv-a"),
@@ -1836,57 +1797,90 @@ mod tests {
             lang: UiLang::Zh,
         };
         let mut central_x = 0.0;
-        let mut out_desktop = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
-                ..Default::default()
-            },
-            |ui| {
-                let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        central_x = ui.max_rect().min.x;
-                    });
-            },
+        let mut out_shapes = Vec::new();
+        for t in [0.0, 0.1, 0.25] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            central_x = ui.max_rect().min.x;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out_shapes = out.shapes;
+        }
+        assert!(
+            (central_x - SIDEBAR_RAIL_WIDTH).abs() <= 1.0,
+            "expected non-reflowing 60px CentralPanel even when Pinned, got {central_x}"
         );
-        out_desktop.textures_delta.clear();
-        assert!((central_x - 240.0).abs() <= 1.0, "expected 240px sidebar, central_x={central_x}");
-        let desktop_texts = collect_text_strings(&out_desktop.shapes);
+        let desktop_texts = collect_text_strings(&out_shapes);
         assert!(desktop_texts.iter().any(|t| t == "Kino"));
         assert!(desktop_texts.iter().any(|t| t == "未观看"));
         assert!(desktop_texts.iter().any(|t| t == "播放器设置"));
         assert!(!desktop_texts.iter().any(|t| t == "全局设置"));
         assert!(!desktop_texts.iter().any(|t| t == "42"), "must never hardcode 42");
 
-        // 2. Narrow 960px: Pinned auto-collapses to 60px rail + opens 240px drawer when drawer_open == true
-        let mut central_narrow_closed = 0.0;
-        let mut out_narrow = ctx.run_ui(
+        // Pressing Esc unpins Pinned overlay back to Hover
+        let mut esc_act = SidebarAction::None;
+        let mut out_esc = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
-                time: Some(0.5),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(0.35),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
                 ..Default::default()
             },
             |ui| {
-                let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        central_narrow_closed = ui.max_rect().min.x;
-                    });
+                esc_act = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
             },
         );
-        out_narrow.textures_delta.clear();
+        out_esc.textures_delta.clear();
+        assert_eq!(esc_act, SidebarAction::SetMode(SidebarMode::Hover));
+
+        // 2. Narrow 960px: Hover rail at 60px + opens 240px drawer when drawer_open == true
+        state.mode = SidebarMode::Hover;
+        let mut central_narrow_closed = 0.0;
+        for t in [0.40, 0.60] {
+            let mut out_narrow = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            central_narrow_closed = ui.max_rect().min.x;
+                        });
+                },
+            );
+            out_narrow.textures_delta.clear();
+        }
         assert!(
-            (central_narrow_closed - 60.0).abs() <= 1.0,
-            "narrow <1024px must auto-collapse to 60px rail, got {central_narrow_closed}"
+            (central_narrow_closed - SIDEBAR_RAIL_WIDTH).abs() <= 1.0,
+            "expected 60px rail at 960px, got {central_narrow_closed}"
         );
 
         state.drawer_open = true;
         // Advance >= 0.25s so 0.18s drawer open animation settles completely to 240px.
         let mut central_narrow_open = 0.0;
         let mut out_drawer_shapes = Vec::new();
-        for t in [0.55, 0.65, 0.75, 0.85] {
+        for t in [0.65, 0.75, 0.85, 0.95] {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
@@ -1906,16 +1900,16 @@ mod tests {
             out_drawer_shapes = out.shapes;
         }
         assert!(
-            (central_narrow_open - 60.0).abs() <= 1.0,
+            (central_narrow_open - SIDEBAR_RAIL_WIDTH).abs() <= 1.0,
             "drawer open must cause ZERO CentralPanel reflow"
         );
         assert!(collect_text_strings(&out_drawer_shapes).iter().any(|t| t == "Kino"));
 
         // Pressing Esc closes drawer
-        let mut out_esc = ctx.run_ui(
+        let mut out_esc2 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
-                time: Some(0.95),
+                time: Some(1.05),
                 events: vec![egui::Event::Key {
                     key: Key::Escape,
                     physical_key: None,
@@ -1929,20 +1923,20 @@ mod tests {
                 let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input_none);
             },
         );
-        out_esc.textures_delta.clear();
-        assert!(!state.drawer_open, "Esc must close narrow sidebar drawer");
+        out_esc2.textures_delta.clear();
+        assert!(!state.drawer_open, "Esc must close sidebar drawer");
     }
 
     #[test]
-    fn desktop_pinned_to_collapsed_animates_and_narrow_snaps_immediately() {
+    fn drawer_closes_on_outside_click_and_pinned_to_collapsed_keeps_60px_rail() {
         let ctx = Context::default();
         let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
         let servers = sample_servers();
         let mut state = SidebarState {
-            mode: SidebarMode::Pinned,
+            mode: SidebarMode::Hover,
             libs_open: false,
             hovered_server_menu_id: None,
-            drawer_open: false,
+            drawer_open: true,
         };
         let input = SidebarInput {
             servers: &servers,
@@ -1955,27 +1949,7 @@ mod tests {
         };
 
         let mut central_x = 0.0;
-        let mut out0 = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
-                time: Some(0.0),
-                ..Default::default()
-            },
-            |ui| {
-                let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input);
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        central_x = ui.max_rect().min.x;
-                    });
-            },
-        );
-        out0.textures_delta.clear();
-        assert!((central_x - 240.0).abs() <= 1.0);
-
-        // Manual desktop collapse animates over 0.18s and settles at 60px within 0.25s
-        state.mode = SidebarMode::Collapsed;
-        for t in [0.05, 0.15, 0.25, 0.30] {
+        for t in [0.0, 0.1, 0.25] {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
@@ -1993,14 +1967,39 @@ mod tests {
             );
             out.textures_delta.clear();
         }
-        assert!(
-            (central_x - SIDEBAR_RAIL_WIDTH).abs() <= 1.0,
-            "expected collapsed rail 60px after 0.25s settle, got {central_x}"
-        );
+        assert!((central_x - SIDEBAR_RAIL_WIDTH).abs() <= 1.0);
+        let open_rect = ctx
+            .data_mut(|d| d.get_temp::<Rect>(Id::unique("sidebar_overlay_last_rect")))
+            .unwrap();
+        assert!((open_rect.max.x - SIDEBAR_OVERLAY_WIDTH).abs() <= 1.0);
 
-        // Expand back to Pinned and verify narrow < 1024px snaps immediately to 60px
-        state.mode = SidebarMode::Pinned;
-        for t in [0.35, 0.45, 0.55, 0.65] {
+        // Clicking scrim at x=420 closes drawer cleanly back to 60px rail
+        let outside = pos2(420.0, 300.0);
+        for (t, pressed) in [(0.30, true), (0.35, false)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(outside),
+                        egui::Event::PointerButton {
+                            pos: outside,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(!state.drawer_open, "clicking scrim outside 240px drawer must close it");
+
+        for t in [0.40, 0.55, 0.70] {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
@@ -2018,27 +2017,10 @@ mod tests {
             );
             out.textures_delta.clear();
         }
-        assert!((central_x - 240.0).abs() <= 1.0);
-
-        let mut out_snap = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
-                time: Some(0.66),
-                ..Default::default()
-            },
-            |ui| {
-                let _ = render_sidebar(&ctx, ui, &tokens, &mut state, &input);
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        central_x = ui.max_rect().min.x;
-                    });
-            },
-        );
-        out_snap.textures_delta.clear();
-        assert!(
-            (central_x - SIDEBAR_RAIL_WIDTH).abs() <= 1.0,
-            "narrow <1024px must snap immediately to 60px rail in 1 frame, got {central_x}"
-        );
+        assert!((central_x - SIDEBAR_RAIL_WIDTH).abs() <= 1.0);
+        let closed_rect = ctx
+            .data_mut(|d| d.get_temp::<Rect>(Id::unique("sidebar_overlay_last_rect")))
+            .unwrap();
+        assert!(closed_rect.max.x <= SIDEBAR_RAIL_WIDTH + 0.5);
     }
 }

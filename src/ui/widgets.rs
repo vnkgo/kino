@@ -8,7 +8,7 @@ use egui::{
     InnerResponse, Key, Layout, Margin, Order, Pos2, Rect, Response, RichText, ScrollArea, Sense,
     Spinner, Ui, Vec2,
 };
-use egui_phosphor::regular;
+use egui_phosphor::{fill, regular};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -33,10 +33,22 @@ pub fn icon_text(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
 }
 
+/// Paint text optically centered on `pos` using actual glyph `mesh_bounds` instead of font line-box
+/// metrics so digits, icons, and CJK labels sit dead-center inside circular and pill buttons.
+#[inline]
+pub fn paint_centered_text(ui: &Ui, pos: Pos2, text: &str, font_id: FontId, color: Color32) {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font_id, color);
+    let draw_pos = if galley.mesh_bounds.is_positive() {
+        pos - galley.mesh_bounds.center().to_vec2()
+    } else {
+        pos - galley.size() * 0.5
+    };
+    ui.painter().galley(draw_pos, galley, color);
+}
+
 #[inline]
 pub fn paint_icon(ui: &Ui, pos: Pos2, glyph: &str, size: f32, color: Color32) {
-    ui.painter()
-        .text(pos, Align2::CENTER_CENTER, glyph, FontId::proportional(size), color);
+    paint_centered_text(ui, pos, glyph, FontId::proportional(size), color);
 }
 
 /// Paint Kino's crisp half-leaf brand mark (cached once per `egui::Context` as a GPU texture).
@@ -133,27 +145,43 @@ pub fn pill_button(
     label: &str,
     active: bool,
 ) -> Response {
-    let mut text = String::new();
-    if let Some(ic) = icon {
-        text.push_str(ic);
-        if !label.is_empty() {
-            text.push(' ');
-        }
-    }
-    text.push_str(label);
+    let icon_galley_m = icon.map(|ic| {
+        ui.painter()
+            .layout_no_wrap(ic.to_string(), FontId::proportional(13.5), Color32::WHITE)
+    });
+    let label_galley_m = if label.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout_no_wrap(label.to_string(), FontId::proportional(12.5), Color32::WHITE),
+        )
+    };
+    let icon_w = icon_galley_m
+        .as_ref()
+        .map(|g| if g.mesh_bounds.is_positive() { g.mesh_bounds.width() } else { g.size().x })
+        .unwrap_or(0.0);
+    let label_w = label_galley_m
+        .as_ref()
+        .map(|g| if g.mesh_bounds.is_positive() { g.mesh_bounds.width() } else { g.size().x })
+        .unwrap_or(0.0);
+    let gap = if icon.is_some() && !label.is_empty() { 5.5 } else { 0.0 };
+    let content_w = icon_w + gap + label_w;
+    let max_h = icon_galley_m
+        .as_ref()
+        .map(|g| g.size().y)
+        .unwrap_or(0.0)
+        .max(label_galley_m.as_ref().map(|g| g.size().y).unwrap_or(0.0));
 
     let enabled = ui.is_enabled();
-    let pad_x = ui.spacing().button_padding.x.max(10.0);
-    let galley_measure = ui
-        .painter()
-        .layout_no_wrap(text.clone(), FontId::proportional(12.5), Color32::WHITE);
-    let natural_w = galley_measure.size().x + pad_x * 2.0;
+    let pad_x = ui.spacing().button_padding.x.max(11.0);
+    let natural_w = content_w + pad_x * 2.0;
     let w = if ui.layout().main_justify {
         ui.available_width().max(natural_w)
     } else {
         natural_w
     };
-    let h = (galley_measure.size().y + 10.0).max(30.0);
+    let h = (max_h + 10.0).max(30.0);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hovered = enabled && (resp.hovered() || resp.has_focus());
@@ -197,12 +225,28 @@ pub fn pill_button(
             p.set_opacity(1.0);
         }
         p.rect(rect, CornerRadius::same(16), bg, border, StrokeKind::Inside);
-        let fg_galley = p.layout_no_wrap(text, FontId::proportional(12.5), fg);
-        let text_pos = pos2(
-            rect.center().x - fg_galley.size().x * 0.5,
-            rect.center().y - fg_galley.size().y * 0.5,
-        );
-        p.galley(text_pos, fg_galley, fg);
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        if let Some(ic) = icon {
+            let ig = p.layout_no_wrap(ic.to_string(), FontId::proportional(13.5), fg);
+            let center = pos2(start_x + icon_w * 0.5, cy);
+            let draw_pos = if ig.mesh_bounds.is_positive() {
+                center - ig.mesh_bounds.center().to_vec2()
+            } else {
+                center - ig.size() * 0.5
+            };
+            p.galley(draw_pos, ig, fg);
+        }
+        if !label.is_empty() {
+            let lg = p.layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+            let center = pos2(start_x + icon_w + gap + label_w * 0.5, cy);
+            let draw_pos = if lg.mesh_bounds.is_positive() {
+                center - lg.mesh_bounds.center().to_vec2()
+            } else {
+                center - lg.size() * 0.5
+            };
+            p.galley(draw_pos, lg, fg);
+        }
     }
 
     if enabled {
@@ -220,27 +264,44 @@ fn render_primary_button(
     rounding: u8,
     min_h: f32,
 ) -> Response {
-    let mut text = String::new();
-    if let Some(ic) = icon {
-        text.push_str(ic);
-        if !label.is_empty() {
-            text.push(' ');
-        }
-    }
-    text.push_str(label);
+    let icon_galley_m = icon.map(|ic| {
+        ui.painter()
+            .layout_no_wrap(ic.to_string(), FontId::proportional(14.0), Color32::WHITE)
+    });
+    let label_font = crate::ui::fonts::medium_font(13.5);
+    let label_galley_m = if label.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout_no_wrap(label.to_string(), label_font.clone(), Color32::WHITE),
+        )
+    };
+    let icon_w = icon_galley_m
+        .as_ref()
+        .map(|g| if g.mesh_bounds.is_positive() { g.mesh_bounds.width() } else { g.size().x })
+        .unwrap_or(0.0);
+    let label_w = label_galley_m
+        .as_ref()
+        .map(|g| if g.mesh_bounds.is_positive() { g.mesh_bounds.width() } else { g.size().x })
+        .unwrap_or(0.0);
+    let gap = if icon.is_some() && !label.is_empty() { 6.0 } else { 0.0 };
+    let content_w = icon_w + gap + label_w;
+    let max_h = icon_galley_m
+        .as_ref()
+        .map(|g| g.size().y)
+        .unwrap_or(0.0)
+        .max(label_galley_m.as_ref().map(|g| g.size().y).unwrap_or(0.0));
 
     let enabled = ui.is_enabled();
     let pad_x = ui.spacing().button_padding.x.max(12.0);
-    let galley_measure = ui
-        .painter()
-        .layout_no_wrap(text.clone(), FontId::proportional(13.0), Color32::WHITE);
-    let natural_w = galley_measure.size().x + pad_x * 2.0;
+    let natural_w = content_w + pad_x * 2.0;
     let w = if ui.layout().main_justify {
         ui.available_width().max(natural_w)
     } else {
         natural_w
     };
-    let h = (galley_measure.size().y + 12.0).max(min_h);
+    let h = (max_h + 12.0).max(min_h);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hovered = enabled && (resp.hovered() || resp.has_focus());
@@ -284,12 +345,28 @@ fn render_primary_button(
             border,
             StrokeKind::Inside,
         );
-        let fg_galley = p.layout_no_wrap(text, FontId::proportional(13.0), fg);
-        let text_pos = pos2(
-            rect.center().x - fg_galley.size().x * 0.5,
-            rect.center().y - fg_galley.size().y * 0.5,
-        );
-        p.galley(text_pos, fg_galley, fg);
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        if let Some(ic) = icon {
+            let ig = p.layout_no_wrap(ic.to_string(), FontId::proportional(14.0), fg);
+            let center = pos2(start_x + icon_w * 0.5, cy);
+            let draw_pos = if ig.mesh_bounds.is_positive() {
+                center - ig.mesh_bounds.center().to_vec2()
+            } else {
+                center - ig.size() * 0.5
+            };
+            p.galley(draw_pos, ig, fg);
+        }
+        if !label.is_empty() {
+            let lg = p.layout_no_wrap(label.to_string(), label_font, fg);
+            let center = pos2(start_x + icon_w + gap + label_w * 0.5, cy);
+            let draw_pos = if lg.mesh_bounds.is_positive() {
+                center - lg.mesh_bounds.center().to_vec2()
+            } else {
+                center - lg.size() * 0.5
+            };
+            p.galley(draw_pos, lg, fg);
+        }
     }
 
     if enabled {
@@ -367,6 +444,223 @@ pub fn icon_circle_button(
         resp.on_hover_text(tip)
     } else {
         resp
+    }
+}
+
+/// Translucent frosted-glass circular button (`slothUI` style: `52–54px` hero play button or `32–40px`
+/// topbar/action glass button) using theme-aware glass fill, `1px` specular border, subtle hover lift,
+/// and high-contrast active state for Favorite/Watched toggles.
+pub fn frosted_glass_circle_button(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    diameter: f32,
+    glyph: &str,
+    active: bool,
+    tooltip: Option<&str>,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = enabled && (resp.hovered() || resp.has_focus());
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("frosted_circle_hover"),
+        hovered,
+        0.14,
+    ));
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (bg, border, fg) = if !enabled {
+            (
+                tokens.hero_circle_glass_fill.gamma_multiply(0.55),
+                tokens.hero_circle_glass_border.gamma_multiply(0.55),
+                tokens.tertiary,
+            )
+        } else if active {
+            let active_fill = tokens.primary.lerp_to_gamma(tokens.primary_hover, hover_t);
+            (active_fill, tokens.primary, tokens.on_primary)
+        } else {
+            let idle_bg = tokens.hero_circle_glass_fill;
+            let hover_bg = tokens.hero_circle_glass_hover;
+            (
+                idle_bg.lerp_to_gamma(hover_bg, hover_t),
+                tokens
+                    .hero_circle_glass_border
+                    .lerp_to_gamma(tokens.primary, hover_t * 0.45),
+                tokens.hero_circle_glass_fg,
+            )
+        };
+
+        let r = diameter * 0.5 + hover_t * 0.75;
+        let center = rect.center();
+        if diameter >= 44.0 {
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 16,
+                spread: 0,
+                color: if tokens.mode.is_dark() {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 92)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 26)
+                },
+            };
+            p.add(shadow.as_shape(
+                Rect::from_center_size(center, vec2(r * 2.0, r * 2.0)),
+                CornerRadius::same(r.ceil().clamp(1.0, 255.0) as u8),
+            ));
+        }
+
+        p.circle(center, r, bg, Stroke::new(1.0, border));
+        let icon_offset = if glyph == regular::PLAY || glyph == fill::PLAY {
+            vec2((diameter * 0.03).max(1.0), 0.0)
+        } else {
+            Vec2::ZERO
+        };
+        let icon_size = diameter * (0.42 + 0.03 * hover_t);
+        if glyph == fill::STAR || glyph == fill::HEART || glyph == fill::PLAY {
+            paint_centered_text(
+                ui,
+                center + icon_offset,
+                glyph,
+                crate::ui::fonts::icon_fill_font(icon_size),
+                fg,
+            );
+        } else {
+            paint_icon(ui, center + icon_offset, glyph, icon_size, fg);
+        }
+    }
+
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// Render a monochrome `★★★★★ 9.2` 5-star rating row using `tokens.star_gold` strictly on stars
+/// and tabular monospace text in `text_color`.
+/// `scale_max` is `10.0` for Emby `CommunityRating` (`0..10`) or `5.0` for 5-star scores.
+pub fn five_star_rating_row(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    rating: f32,
+    scale_max: f32,
+    text_color: Color32,
+) {
+    let norm = (rating / scale_max.max(0.1)).clamp(0.0, 1.0);
+    let filled_stars = (norm * 5.0).round() as usize;
+    let empty_star_col = text_color.gamma_multiply(0.24);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for idx in 0..5 {
+            let star_col = if idx < filled_stars {
+                tokens.star_gold
+            } else {
+                empty_star_col
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(fill::STAR)
+                        .font(crate::ui::fonts::icon_fill_font(12.5))
+                        .color(star_col),
+                )
+                .selectable(false),
+            );
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{rating:.1}"))
+                    .font(crate::ui::fonts::medium_font(12.5))
+                    .color(text_color),
+            )
+            .selectable(false),
+        );
+    });
+}
+
+/// Pure frameless underline season tab (`Season 1` / `第 1 季`) with `2.5px` bright `tokens.primary`
+/// underline when selected and muted text when unselected.
+pub fn underline_season_tab(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    label: &str,
+    selected: bool,
+) -> Response {
+    let font = crate::ui::fonts::medium_font(13.5);
+    let galley_m = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.text);
+    let text_w = if galley_m.mesh_bounds.is_positive() {
+        galley_m.mesh_bounds.width()
+    } else {
+        galley_m.size().x
+    };
+    let w = (text_w + 16.0).max(52.0);
+    let h = 34.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("underline_tab_hover"),
+        resp.hovered() || resp.has_focus(),
+        0.12,
+    ));
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fg = if selected {
+            tokens.text
+        } else {
+            tokens.muted.lerp_to_gamma(tokens.text, hover_t)
+        };
+        paint_centered_text(ui, pos2(rect.center().x, rect.center().y - 2.0), label, font, fg);
+
+        if selected {
+            let line_rect = Rect::from_min_max(
+                pos2(rect.min.x, rect.max.y - 2.5),
+                pos2(rect.max.x, rect.max.y),
+            );
+            p.rect_filled(line_rect, CornerRadius::same(1), tokens.primary);
+        } else if hover_t > 0.01 {
+            let line_rect = Rect::from_min_max(
+                pos2(rect.min.x + 6.0, rect.max.y - 1.5),
+                pos2(rect.max.x - 6.0, rect.max.y),
+            );
+            p.rect_filled(
+                line_rect,
+                CornerRadius::same(1),
+                tokens.border_strong.gamma_multiply(hover_t),
+            );
+        }
+    }
+
+    resp
+}
+
+/// Convenience wrapper for `ThemeTokens::paint_hero_vignette_scrim` in UI views.
+#[inline]
+pub fn paint_hero_vignette_scrim(
+    ui: &Ui,
+    rect: Rect,
+    tokens: &ThemeTokens,
+    left_coverage: f32,
+) {
+    if ui.is_rect_visible(rect) {
+        tokens.paint_hero_vignette_scrim(ui.painter(), rect, left_coverage);
+    }
+}
+
+/// Convenience wrapper for `ThemeTokens::paint_light_topbar_scrim` in UI views.
+#[inline]
+pub fn paint_light_topbar_scrim(ui: &Ui, hero_rect: Rect, tokens: &ThemeTokens) {
+    if ui.is_rect_visible(hero_rect) {
+        tokens.paint_light_topbar_scrim(ui.painter(), hero_rect);
     }
 }
 
@@ -817,7 +1111,7 @@ pub fn hairline_separator(ui: &mut Ui, tokens: &ThemeTokens) {
 }
 
 /// Frosted glass container that paints GPU `backdrop-filter` blur strictly behind `add_contents`
-/// (with graceful fallback when `!on_opaque_canvas`), plus a subtle `1px` border.
+/// (with graceful fallback when `!on_opaque_canvas`), plus soft double shadow and subtle `1px` border.
 pub fn frosted_glass_frame<R>(
     ui: &mut Ui,
     tokens: &ThemeTokens,
@@ -827,18 +1121,57 @@ pub fn frosted_glass_frame<R>(
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> InnerResponse<R> {
     let r_u8 = rounding.round().clamp(0.0, 255.0) as u8;
+    let cr = CornerRadius::same(r_u8);
     let bg_idx = ui.painter().add(Shape::Noop);
 
     let inner = Frame::new()
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(r_u8))
+        .corner_radius(cr)
         .show(ui, add_contents);
 
     let rect = inner.response.rect;
     if rect.is_positive() && ui.is_rect_visible(rect) {
-        let tint = tint_override.unwrap_or(tokens.glass_strong_tint);
-        let mut shapes = build_frosted_backdrop_shapes(
+        let default_tint = if on_opaque_canvas {
+            if tokens.mode.is_dark() {
+                Color32::from_rgba_unmultiplied(18, 20, 26, 178)
+            } else {
+                Color32::from_rgba_unmultiplied(248, 248, 252, 184)
+            }
+        } else if tokens.mode.is_dark() {
+            Color32::from_rgba_unmultiplied(18, 20, 26, 244)
+        } else {
+            Color32::from_rgba_unmultiplied(250, 250, 252, 244)
+        };
+        let tint = tint_override.unwrap_or(default_tint);
+
+        let mut shapes = Vec::with_capacity(6);
+        if on_opaque_canvas && rounding > 0.0 {
+            let outer_shadow = egui::epaint::Shadow {
+                offset: [0, 12],
+                blur: 28,
+                spread: 2,
+                color: if tokens.mode.is_dark() {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 96)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 28)
+                },
+            };
+            let contact_shadow = egui::epaint::Shadow {
+                offset: [0, 3],
+                blur: 8,
+                spread: 0,
+                color: if tokens.mode.is_dark() {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 64)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 16)
+                },
+            };
+            shapes.push(Shape::Rect(outer_shadow.as_shape(rect, cr)));
+            shapes.push(Shape::Rect(contact_shadow.as_shape(rect, cr)));
+        }
+
+        shapes.extend(build_frosted_backdrop_shapes(
             ui,
             rect,
             rounding,
@@ -847,11 +1180,17 @@ pub fn frosted_glass_frame<R>(
             tokens.specular_rim,
             DEFAULT_GLASS_SATURATION,
             on_opaque_canvas,
-        );
+        ));
+
+        let border_col = if on_opaque_canvas && tokens.mode.is_dark() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        } else {
+            tokens.border
+        };
         shapes.push(Shape::rect_stroke(
             rect,
-            CornerRadius::same(r_u8),
-            Stroke::new(1.0, tokens.border),
+            cr,
+            Stroke::new(1.0, border_col),
             StrokeKind::Inside,
         ));
         ui.painter().set(bg_idx, Shape::Vec(shapes));
@@ -1070,7 +1409,7 @@ pub fn frosted_select_dropdown(
                 ui,
                 tokens,
                 12.0,
-                Some(tokens.glass_strong_tint),
+                None,
                 on_opaque_canvas,
                 |ui| {
                     Frame::new().inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -1475,6 +1814,184 @@ mod tests {
             assert!(
                 has_expected_fill_and_border,
                 "disabled primary CTA must use crisp monochrome fill and border"
+            );
+        }
+    }
+
+    #[test]
+    fn frosted_glass_frame_liquid_glass_and_fallback_behavior() {
+        fn count_callbacks(shape: &Shape) -> usize {
+            match shape {
+                Shape::Callback(_) => 1,
+                Shape::Vec(v) => v.iter().map(count_callbacks).sum(),
+                _ => 0,
+            }
+        }
+        fn collect_rects(shape: &Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                Shape::Rect(r) => out.push(r.clone()),
+                Shape::Vec(v) => {
+                    for s in v {
+                        collect_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = Context::default();
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        let light = ThemeTokens::for_mode(ThemeMode::Light);
+
+        // 1. Opaque canvas (ViewportId::ROOT) uses Liquid Glass PaintCallback + double shadow + subtle border
+        let mut out_root = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                frosted_glass_frame(ui, &dark, 16.0, None, true, |ui| {
+                    ui.label("Liquid Glass");
+                });
+            },
+        );
+        out_root.textures_delta.clear();
+        let cb_count: usize = out_root
+            .shapes
+            .iter()
+            .map(|cs| count_callbacks(&cs.shape))
+            .sum();
+        assert_eq!(cb_count, 1, "on_opaque_canvas=true must emit 1 PaintCallback");
+        let mut root_rects = Vec::new();
+        for cs in &out_root.shapes {
+            collect_rects(&cs.shape, &mut root_rects);
+        }
+        assert!(
+            root_rects
+                .iter()
+                .any(|r| r.stroke == Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28))),
+            "dark mode on_opaque_canvas=true must use subtle rgba(255,255,255,28) glass border"
+        );
+        assert!(
+            root_rects.iter().filter(|r| r.blur_width > 0.0).count() >= 2,
+            "on_opaque_canvas=true must emit soft double shadow behind glass"
+        );
+
+        // 2. Non-opaque fallback preserves alpha = 244 and skips GL callback
+        for (tokens, expected_fill) in [
+            (&dark, Color32::from_rgba_unmultiplied(18, 20, 26, 244)),
+            (&light, Color32::from_rgba_unmultiplied(250, 250, 252, 244)),
+        ] {
+            let mut out_sec = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    frosted_glass_frame(ui, tokens, 16.0, None, false, |ui| {
+                        ui.label("Fallback Glass");
+                    });
+                },
+            );
+            out_sec.textures_delta.clear();
+            let sec_cb: usize = out_sec
+                .shapes
+                .iter()
+                .map(|cs| count_callbacks(&cs.shape))
+                .sum();
+            assert_eq!(sec_cb, 0, "on_opaque_canvas=false must skip GL PaintCallback");
+            let mut sec_rects = Vec::new();
+            for cs in &out_sec.shapes {
+                collect_rects(&cs.shape, &mut sec_rects);
+            }
+            assert!(
+                sec_rects.iter().any(|r| r.fill == expected_fill),
+                "on_opaque_canvas=false must preserve alpha=244 fallback fill {expected_fill:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slothui_glass_circle_star_rating_and_underline_tabs_render_cleanly() {
+        let ctx = Context::default();
+        crate::ui::fonts::install_fonts(&ctx);
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        let light = ThemeTokens::for_mode(ThemeMode::Light);
+
+        for tokens in [&dark, &light] {
+            let mut circle_rect = Rect::NOTHING;
+            let mut tab_selected_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        circle_rect = frosted_glass_circle_button(
+                            ui,
+                            tokens,
+                            52.0,
+                            regular::PLAY,
+                            false,
+                            Some("Play"),
+                        )
+                        .rect;
+                        let _ = frosted_glass_circle_button(
+                            ui,
+                            tokens,
+                            38.0,
+                            regular::HEART,
+                            true,
+                            None,
+                        );
+                        five_star_rating_row(ui, tokens, 9.2, 10.0, tokens.hero_fg_primary);
+                    });
+                    ui.horizontal(|ui| {
+                        tab_selected_rect =
+                            underline_season_tab(ui, tokens, "Season 1", true).rect;
+                        let _ = underline_season_tab(ui, tokens, "Season 2", false);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+
+            assert!((circle_rect.width() - 52.0).abs() <= 0.5);
+            assert!((circle_rect.height() - 52.0).abs() <= 0.5);
+
+            // Verify star_gold is applied to filled star glyphs
+            let has_gold_star = out.shapes.iter().any(|cs| {
+                if let Shape::Text(ts) = &cs.shape {
+                    ts.override_text_color == Some(tokens.star_gold)
+                        || ts
+                            .galley
+                            .job
+                            .sections
+                            .iter()
+                            .any(|sec| sec.format.color == tokens.star_gold)
+                } else {
+                    false
+                }
+            });
+            assert!(
+                has_gold_star,
+                "{:?} five_star_rating_row must color filled stars with tokens.star_gold",
+                tokens.mode
+            );
+
+            // Verify selected underline tab emits 2.5px tokens.primary bar at bottom
+            let has_underline = out.shapes.iter().any(|cs| {
+                matches!(
+                    &cs.shape,
+                    Shape::Rect(r) if r.fill == tokens.primary
+                        && (r.rect.height() - 2.5).abs() <= 0.2
+                        && (r.rect.width() - tab_selected_rect.width()).abs() <= 0.5
+                )
+            });
+            assert!(
+                has_underline,
+                "{:?} selected underline_season_tab must paint 2.5px tokens.primary bar",
+                tokens.mode
             );
         }
     }

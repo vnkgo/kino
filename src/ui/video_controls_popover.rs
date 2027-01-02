@@ -141,7 +141,8 @@ const TONE_MAPPING_OPTIONS: &[(&str, &str, &str)] = &[
 ];
 
 const SUB_FONT_OPTIONS: &[(&str, &str, &str)] = &[
-    ("auto", "自动优选（防黑边穿模）", "Auto Clean CJK Font"),
+    ("auto", "自动优选（MiSans / 防黑边穿模）", "Auto Clean CJK Font (MiSans)"),
+    ("MiSans Medium", "小米 MiSans Medium（推荐）", "MiSans Medium"),
     ("Noto Sans SC Medium", "思源黑体中等 (Noto Sans SC)", "Noto Sans SC Medium"),
     ("SimHei", "黑体（系统内置）", "SimHei (Built-in Windows)"),
     ("STXihei", "华文细黑 (STXihei)", "STXihei"),
@@ -213,21 +214,28 @@ fn render_selectable_row(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let liquid_glass = tokens.mode.is_dark() && tokens.glass_strong_tint.a() < 220;
         let bg = if selected {
             tokens.surface_high
         } else {
             tokens.surface.lerp_to_gamma(tokens.surface_high, hover_t)
         };
-        let border = if selected {
-            tokens.primary
+        let border = if liquid_glass {
+            if selected {
+                Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 64))
+            } else {
+                Stroke::NONE
+            }
+        } else if selected {
+            Stroke::new(1.0, tokens.primary)
         } else {
-            tokens.border.lerp_to_gamma(tokens.border_strong, hover_t)
+            Stroke::new(1.0, tokens.border.lerp_to_gamma(tokens.border_strong, hover_t))
         };
         p.rect(
             rect,
             CornerRadius::same(radii::DEFAULT as u8),
             bg,
-            Stroke::new(1.0, border),
+            border,
             StrokeKind::Inside,
         );
 

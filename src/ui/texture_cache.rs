@@ -44,6 +44,8 @@ struct TextureEntry {
     byte_size: usize,
     last_used_frame: u64,
     dominant_color: Option<Color32>,
+    avg_luma: f32,
+    avg_sat: f32,
 }
 
 pub struct TextureCache {
@@ -104,6 +106,11 @@ impl TextureCache {
         let entry = self.entries.get_mut(key)?;
         entry.last_used_frame = self.current_frame;
         Some((entry.handle.id(), entry.size))
+    }
+
+    pub fn get_with_logo_metrics(&self, key: &str) -> Option<(egui::TextureId, [u32; 2], f32, f32)> {
+        let entry = self.entries.get(key)?;
+        Some((entry.handle.id(), entry.size, entry.avg_luma, entry.avg_sat))
     }
 
     pub fn get_crop_uv(&self, key: &str) -> Option<Rect> {
@@ -390,9 +397,16 @@ impl TextureCache {
         }
 
         let color_image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        let handle = ctx.load_texture(key.clone(), color_image, TextureOptions::LINEAR);
+        let tex_options = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        };
+        let handle = ctx.load_texture(key.clone(), color_image, tex_options);
         let effective_bytes = byte_size.max(width * height * 4);
         let dominant_color = Some(extract_ambient_color(width, height, &rgba));
+        let (avg_luma, avg_sat) = extract_opaque_logo_metrics(width, height, &rgba);
 
         if let Some(old) = self.entries.insert(
             key,
@@ -402,6 +416,8 @@ impl TextureCache {
                 byte_size: effective_bytes,
                 last_used_frame: self.current_frame,
                 dominant_color,
+                avg_luma,
+                avg_sat,
             },
         ) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
@@ -573,6 +589,54 @@ pub fn extract_ambient_color(width: usize, height: usize, rgba: &[u8]) -> Color3
     )
 }
 
+/// Compute average Rec.709 relative luminance and average HSV saturation over opaque pixels (`alpha >= 64`).
+/// Returns `(0.0, 0.0)` when the buffer has no opaque pixels.
+pub fn extract_opaque_logo_metrics(width: usize, height: usize, rgba: &[u8]) -> (f32, f32) {
+    let total_pixels = width.saturating_mul(height);
+    if total_pixels == 0 || rgba.len() < total_pixels * 4 {
+        return (0.0, 0.0);
+    }
+
+    let step = if total_pixels > 262_144 {
+        (total_pixels / 65_536).max(1)
+    } else {
+        1
+    };
+
+    let mut luma_sum = 0.0_f64;
+    let mut sat_sum = 0.0_f64;
+    let mut count = 0_u64;
+
+    let mut idx = 0usize;
+    while idx < total_pixels {
+        let base = idx * 4;
+        let a = rgba[base + 3];
+        if a >= 64 {
+            let r = rgba[base] as f64 / 255.0;
+            let g = rgba[base + 1] as f64 / 255.0;
+            let b = rgba[base + 2] as f64 / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1e-6 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            luma_sum += luma;
+            sat_sum += sat;
+            count += 1;
+        }
+        idx += step;
+    }
+
+    if count == 0 {
+        (0.0, 0.0)
+    } else {
+        ((luma_sum / count as f64) as f32, (sat_sum / count as f64) as f32)
+    }
+}
+
 /// Convert `[u0, v0, u1, v1]` normalized crop coordinates (e.g., from `SeekFrameData::crop_uv`)
 /// into an `egui::Rect` suitable for `egui::Image::uv(...)`.
 #[inline]
@@ -605,7 +669,71 @@ pub fn cover_uv_rect(tex_size: [u32; 2], target_size: egui::Vec2) -> Rect {
     }
 }
 
+/// Clean transparent `:Logo:` RGBA buffers in premultiplied space:
+/// 1. Zeroes RGB on `alpha == 0` texels so straight-alpha transparent white `[255,255,255,0]`
+///    never bleeds bright fringes during resampling;
+/// 2. Pre-downsamples oversized logos (`> 800x320`) in true premultiplied-alpha Gaussian space
+///    (non-negative kernel weights = zero ringing halos on high-contrast calligraphy strokes).
+pub fn prepare_logo_rgba(width: u32, height: u32, mut raw: Vec<u8>) -> (usize, usize, Vec<u8>) {
+    if width == 0 || height == 0 || raw.len() != (width as usize) * (height as usize) * 4 {
+        return (width as usize, height as usize, raw);
+    }
+
+    for px in raw.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        }
+    }
+
+    const MAX_LOGO_W: u32 = 800;
+    const MAX_LOGO_H: u32 = 320;
+    if width <= MAX_LOGO_W && height <= MAX_LOGO_H {
+        return (width as usize, height as usize, raw);
+    }
+
+    // Convert to premultiplied RGBA8 before Gaussian downsampling so semi-transparent edges
+    // never blend with transparent background RGB values.
+    for px in raw.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+
+    let Some(premult_img) = image::RgbaImage::from_raw(width, height, raw) else {
+        return (0, 0, Vec::new());
+    };
+    let scale = (MAX_LOGO_W as f32 / width as f32).min(MAX_LOGO_H as f32 / height as f32);
+    let dst_w = ((width as f32 * scale).round() as u32).max(1);
+    let dst_h = ((height as f32 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(
+        &premult_img,
+        dst_w,
+        dst_h,
+        image::imageops::FilterType::Gaussian,
+    );
+
+    // Un-premultiply back for `ColorImage::from_rgba_unmultiplied` (which premultiplies once on upload).
+    let mut out = resized.into_raw();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    (dst_w as usize, dst_h as usize, out)
+}
+
 async fn decode_and_emit(key: String, bytes: Vec<u8>, bus: CoreEventBus) {
+    let is_logo = key.contains(":Logo:");
     let decoded = tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes).ok()?;
         let rgba = img.to_rgba8();
@@ -614,8 +742,16 @@ async fn decode_and_emit(key: String, bytes: Vec<u8>, bus: CoreEventBus) {
             return None;
         }
         let raw = rgba.into_raw();
-        let byte_size = raw.len();
-        Some((w as usize, h as usize, raw, byte_size))
+        let (final_w, final_h, final_raw) = if is_logo {
+            prepare_logo_rgba(w, h, raw)
+        } else {
+            (w as usize, h as usize, raw)
+        };
+        if final_w == 0 || final_h == 0 {
+            return None;
+        }
+        let byte_size = final_raw.len();
+        Some((final_w, final_h, final_raw, byte_size))
     })
     .await
     .ok()
@@ -755,5 +891,58 @@ mod tests {
             cache.get_dominant_color_for_item("srv1", "ep-20", Some("series-10")),
             Some(ep_backdrop_col)
         );
+    }
+
+    #[test]
+    fn get_with_logo_metrics_distinguishes_white_and_colored_logos_on_transparent_bg() {
+        let ctx = Context::default();
+        let mut cache = TextureCache::default();
+
+        // 8x8 white logo on transparent background (mostly alpha=0, a quarter pure white alpha=255)
+        let mut white_logo = vec![0u8; 8 * 8 * 4];
+        for i in 0..16 {
+            let off = i * 4;
+            white_logo[off] = 248;
+            white_logo[off + 1] = 248;
+            white_logo[off + 2] = 250;
+            white_logo[off + 3] = 255;
+        }
+        // Add low-alpha fringes (a < 64) in bright red that must be ignored
+        for i in 16..24 {
+            let off = i * 4;
+            white_logo[off] = 255;
+            white_logo[off + 1] = 0;
+            white_logo[off + 2] = 0;
+            white_logo[off + 3] = 30;
+        }
+        let white_key = TextureCache::emby_image_key("srv1", "ser-eva", "Logo", "tag=w&format=Png");
+        cache.on_texture_decoded(&ctx, white_key.clone(), 8, 8, white_logo, 256);
+
+        let (_id_w, size_w, luma_w, sat_w) = cache.get_with_logo_metrics(&white_key).unwrap();
+        assert_eq!(size_w, [8, 8]);
+        assert!(luma_w > 0.90, "expected high luma for white logo, got {luma_w}");
+        assert!(sat_w < 0.05, "expected low saturation for white logo, got {sat_w}");
+
+        // 8x8 bright gold/orange colored logo on transparent background
+        let mut colored_logo = vec![0u8; 8 * 8 * 4];
+        for i in 0..16 {
+            let off = i * 4;
+            colored_logo[off] = 250;
+            colored_logo[off + 1] = 200;
+            colored_logo[off + 2] = 50;
+            colored_logo[off + 3] = 220;
+        }
+        let color_key = TextureCache::emby_image_key("srv1", "mov-gold", "Logo", "tag=c&format=Png");
+        cache.on_texture_decoded(&ctx, color_key.clone(), 8, 8, colored_logo, 256);
+
+        let (_id_c, size_c, luma_c, sat_c) = cache.get_with_logo_metrics(&color_key).unwrap();
+        assert_eq!(size_c, [8, 8]);
+        assert!(luma_c > 0.62, "expected high luma for bright colored logo, got {luma_c}");
+        assert!(sat_c > 0.70, "expected high saturation for colored logo, got {sat_c}");
+
+        // Fully transparent image yields (0.0, 0.0)
+        let empty_rgba = vec![0u8; 4 * 4 * 4];
+        assert_eq!(extract_opaque_logo_metrics(4, 4, &empty_rgba), (0.0, 0.0));
+        assert!(cache.get_with_logo_metrics("missing").is_none());
     }
 }

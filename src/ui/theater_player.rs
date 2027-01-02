@@ -5,7 +5,8 @@ use crate::core::store::{PlayerSettings, PublicServerProfile};
 use crate::core::stream_proxy::StreamProxyStats;
 use crate::core::thumbnails::ThumbnailManager;
 use crate::ui::danmaku_layer::{
-    render_danmaku_canvas, render_danmaku_drawer_in_rect, DanmakuAction, DanmakuLayerState,
+    next_danmaku_repaint_delay, render_danmaku_canvas, render_danmaku_drawer_in_rect,
+    DanmakuAction, DanmakuLayerState,
 };
 use crate::ui::glass_blur::paint_cover_ambient_glow;
 use crate::ui::i18n::{tr, UiLang};
@@ -20,17 +21,19 @@ use crate::ui::video_controls_popover::{
 };
 use crate::ui::widgets::{
     badge_pill, cinepulse_switch, ease_out_cubic, frosted_glass_frame, hairline_separator,
-    icon_circle_button, paint_icon, pill_button, primary_cta_button, primary_pill_button,
+    icon_circle_button, paint_centered_text, paint_icon, pill_button, primary_cta_button,
+    primary_pill_button,
 };
 use egui::epaint::{CornerRadius, Mesh, Shape, Stroke, StrokeKind};
 use egui::{
-    Align, Align2, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Image, Key, Layout,
-    Margin, Order, PointerButton, Popup, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense,
-    Slider, Spinner, Ui, ViewportCommand, pos2, vec2,
+    Align, Area, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Image, Key, Layout, Margin,
+    Order, PointerButton, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Slider, Spinner,
+    Ui, pos2, vec2,
 };
 use egui_phosphor::regular;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,35 +45,39 @@ const CINEMA_MUTED: Color32 = Color32::from_rgb(161, 161, 170); // #A1A1AA
 
 #[inline]
 fn cinema_glass_tint() -> Color32 {
-    Color32::from_rgba_unmultiplied(18, 18, 22, 218)
+    Color32::from_rgba_unmultiplied(16, 16, 20, 184)
 }
 #[inline]
 fn cinema_pill_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(18, 18, 22, 218)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
 }
 #[inline]
 fn cinema_dock_btn_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(36, 36, 42, 212)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
 }
 #[inline]
 fn cinema_dock_btn_hover() -> Color32 {
-    Color32::from_rgba_unmultiplied(54, 54, 62, 236)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+}
+#[inline]
+fn cinema_dock_btn_active() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 54)
 }
 #[inline]
 fn cinema_border() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
 }
 #[inline]
 fn cinema_border_strong() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 84)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 56)
 }
 #[inline]
 fn cinema_specular_rim() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+    Color32::from_rgba_unmultiplied(255, 255, 255, 38)
 }
 #[inline]
 fn cinema_obs_tint() -> Color32 {
-    Color32::from_rgba_unmultiplied(10, 10, 12, 218)
+    Color32::from_rgba_unmultiplied(12, 12, 16, 212)
 }
 
 fn cinema_osd_tokens() -> ThemeTokens {
@@ -90,13 +97,27 @@ fn cinema_popover_tokens(on_opaque_canvas: bool) -> ThemeTokens {
         16,
         16,
         20,
-        if on_opaque_canvas { 224 } else { 244 },
+        if on_opaque_canvas { 184 } else { 244 },
+    );
+    t.sidebar_frosted_tint = Color32::from_rgba_unmultiplied(
+        14,
+        14,
+        18,
+        if on_opaque_canvas { 188 } else { 244 },
     );
     t.text = Color32::from_rgb(0xF5, 0xF5, 0xF7);
     t.muted = Color32::from_rgb(0xB4, 0xB4, 0xBC);
     t.tertiary = Color32::from_rgb(0x94, 0x94, 0x9E);
-    t.surface_high = Color32::from_rgb(0x26, 0x26, 0x2B);
-    t.border = Color32::from_rgb(0x36, 0x36, 0x3E);
+    if on_opaque_canvas {
+        t.surface = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+        t.surface_high = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+        t.surface_highest = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
+        t.border = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+        t.border_strong = Color32::from_rgba_unmultiplied(255, 255, 255, 52);
+    } else {
+        t.surface_high = Color32::from_rgb(0x26, 0x26, 0x2B);
+        t.border = Color32::from_rgb(0x36, 0x36, 0x3E);
+    }
     t
 }
 
@@ -106,16 +127,53 @@ struct AmbientColorAnim {
     last_time: f64,
 }
 
+#[derive(Debug, Clone)]
+struct AmbientTargetCache {
+    server_id: String,
+    item_id: String,
+    series_id: String,
+    handle_count: usize,
+    target: Option<Color32>,
+}
+
 fn resolve_smooth_ambient_color(
     ctx: &egui::Context,
     state: &TheaterPlayerState,
     textures: &TextureCache,
 ) -> Option<Color32> {
-    let target = textures.get_dominant_color_for_item(
-        &state.server_id,
-        &state.item_id,
-        (!state.series_id.is_empty()).then_some(state.series_id.as_str()),
-    )?;
+    let handle_count = textures.stats().handle_count;
+    let target_cache_id = Id::unique("theater_ambient_target_cache");
+    let cached = ctx.data(|d| d.get_temp::<AmbientTargetCache>(target_cache_id));
+    let target = match cached {
+        Some(ref c)
+            if c.handle_count == handle_count
+                && c.server_id == state.server_id
+                && c.item_id == state.item_id
+                && c.series_id == state.series_id =>
+        {
+            c.target
+        }
+        _ => {
+            let computed = textures.get_dominant_color_for_item(
+                &state.server_id,
+                &state.item_id,
+                (!state.series_id.is_empty()).then_some(state.series_id.as_str()),
+            );
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    target_cache_id,
+                    AmbientTargetCache {
+                        server_id: state.server_id.clone(),
+                        item_id: state.item_id.clone(),
+                        series_id: state.series_id.clone(),
+                        handle_count,
+                        target: computed,
+                    },
+                );
+            });
+            computed
+        }
+    }?;
     let target_rgb = [target.r() as f32, target.g() as f32, target.b() as f32];
     let now = ctx.input(|i| i.time);
     let anim_id = Id::unique("theater_ambient_rgb_anim");
@@ -158,6 +216,7 @@ fn resolve_smooth_ambient_color(
 pub enum TheaterPopover {
     #[default]
     None,
+    MoreMenu,
     VideoControls,
     DualSub,
     Chapters,
@@ -297,6 +356,7 @@ pub enum TheaterAction {
     Danmaku(DanmakuAction),
     MinimizeWindow,
     ToggleMaximizeWindow,
+    StartWindowDrag,
     CloseWindow,
 }
 
@@ -328,6 +388,46 @@ fn paint_osd_gradient(ui: &Ui, rect: Rect, top_color: Color32, bottom_color: Col
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     ui.painter().add(Shape::mesh(mesh));
+}
+
+fn paint_top_cinema_vignette(ui: &Ui, rect: Rect, osd_t: f32) {
+    let a0 = (218.0 * osd_t).round().clamp(0.0, 255.0) as u8;
+    let a1 = (120.0 * osd_t).round().clamp(0.0, 255.0) as u8;
+    let c0 = Color32::from_rgba_unmultiplied(8, 8, 10, a0);
+    let c1 = Color32::from_rgba_unmultiplied(8, 8, 10, a1);
+    let c2 = Color32::TRANSPARENT;
+
+    let y0 = rect.min.y;
+    let y1 = rect.min.y + rect.height() * 0.42;
+    let y2 = rect.max.y;
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(pos2(rect.min.x, y0), c0);
+    mesh.colored_vertex(pos2(rect.max.x, y0), c0);
+    mesh.colored_vertex(pos2(rect.min.x, y1), c1);
+    mesh.colored_vertex(pos2(rect.max.x, y1), c1);
+    mesh.colored_vertex(pos2(rect.min.x, y2), c2);
+    mesh.colored_vertex(pos2(rect.max.x, y2), c2);
+    mesh.add_triangle(0, 1, 3);
+    mesh.add_triangle(0, 3, 2);
+    mesh.add_triangle(2, 3, 5);
+    mesh.add_triangle(2, 5, 4);
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+fn paint_shadowed_galley(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    shadow_alpha: u8,
+) {
+    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha);
+    let shadow_galley = painter.layout_no_wrap(text.to_string(), font.clone(), shadow_col);
+    painter.galley(pos + vec2(0.0, 1.0), shadow_galley, shadow_col);
+    let fg_galley = painter.layout_no_wrap(text.to_string(), font, color);
+    painter.galley(pos, fg_galley, color);
 }
 
 fn short_video_codec(raw: &str) -> String {
@@ -403,6 +503,98 @@ fn format_bytes_label(bytes: u64) -> String {
             format!("{:.0} KB", bytes as f64 / 1024.0)
         }
     }
+}
+
+#[derive(Clone)]
+struct CachedTracks {
+    fingerprint: u64,
+    audio: Arc<Vec<ParsedTrack>>,
+    sub: Arc<Vec<ParsedTrack>>,
+}
+
+#[derive(Clone)]
+struct CachedChapters {
+    fingerprint: u64,
+    chapters: Arc<Vec<ParsedChapter>>,
+}
+
+fn fingerprint_track_list(raw: &[Value]) -> u64 {
+    let mut h = DefaultHasher::new();
+    raw.len().hash(&mut h);
+    for t in raw {
+        t.get("id").and_then(|v| v.as_i64()).hash(&mut h);
+        t.get("type").and_then(|v| v.as_str()).hash(&mut h);
+        t.get("selected").and_then(|v| v.as_bool()).hash(&mut h);
+        t.get("main-selection").and_then(|v| v.as_i64()).hash(&mut h);
+        t.get("external").and_then(|v| v.as_bool()).hash(&mut h);
+        t.get("title").and_then(|v| v.as_str()).hash(&mut h);
+        t.get("lang").and_then(|v| v.as_str()).hash(&mut h);
+        t.get("codec").and_then(|v| v.as_str()).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn fingerprint_chapter_list(raw: &[Value], duration: f64) -> u64 {
+    let mut h = DefaultHasher::new();
+    raw.len().hash(&mut h);
+    duration.to_bits().hash(&mut h);
+    for c in raw {
+        c.get("title").and_then(|v| v.as_str()).hash(&mut h);
+        c.get("time").and_then(|v| v.as_f64()).map(f64::to_bits).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_parse_tracks(
+    ctx: &egui::Context,
+    raw: &[Value],
+) -> (Arc<Vec<ParsedTrack>>, Arc<Vec<ParsedTrack>>) {
+    let fp = fingerprint_track_list(raw);
+    let cache_id = Id::unique("theater_parsed_tracks_cache");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedTracks>(cache_id)) {
+        if cached.fingerprint == fp {
+            return (cached.audio, cached.sub);
+        }
+    }
+    let (a, s) = parse_tracks(raw);
+    let audio = Arc::new(a);
+    let sub = Arc::new(s);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedTracks {
+                fingerprint: fp,
+                audio: Arc::clone(&audio),
+                sub: Arc::clone(&sub),
+            },
+        );
+    });
+    (audio, sub)
+}
+
+fn cached_parse_chapters(
+    ctx: &egui::Context,
+    raw: &[Value],
+    duration: f64,
+) -> Arc<Vec<ParsedChapter>> {
+    let fp = fingerprint_chapter_list(raw, duration);
+    let cache_id = Id::unique("theater_parsed_chapters_cache");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedChapters>(cache_id)) {
+        if cached.fingerprint == fp {
+            return cached.chapters;
+        }
+    }
+    let chapters = Arc::new(parse_chapters(raw, duration));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedChapters {
+                fingerprint: fp,
+                chapters: Arc::clone(&chapters),
+            },
+        );
+    });
+    chapters
 }
 
 fn parse_tracks(raw: &[Value]) -> (Vec<ParsedTrack>, Vec<ParsedTrack>) {
@@ -621,27 +813,249 @@ fn build_stream_status_label(
         }
     }
 
-    if !m.hwdec_current.is_empty() {
-        parts.push(format!(
-            "{} ({})",
-            tr(lang, "直接播放", "Direct Play"),
-            m.hwdec_current.to_ascii_uppercase()
-        ));
-    } else {
-        parts.push(tr(lang, "直接播放", "Direct Play").to_string());
-    }
+    parts.push(tr(lang, "直接播放", "Direct Play").to_string());
 
     if settings.anime4k_preset != "off" {
         parts.push("Anime4K".to_string());
     }
 
-    if m.video_bitrate > 0.0 {
-        parts.push(format!("{:.1} Mbps", m.video_bitrate / 1_000_000.0));
-    } else if m.cache_speed > 0.0 {
-        parts.push(format_network_speed(m.cache_speed));
-    }
-
     parts.join(" · ")
+}
+
+fn clean_color_token(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "dolbyvision" || low == "dovi" {
+        "Dolby Vision".to_string()
+    } else if low.starts_with("bt.") {
+        format!("BT.{}", &t[3..])
+    } else if matches!(low.as_str(), "pq" | "hlg" | "srgb") {
+        t.to_ascii_uppercase()
+    } else {
+        t.to_ascii_uppercase()
+    }
+}
+
+fn clean_audio_codec_name(raw: &str) -> String {
+    let head = raw
+        .split(['/', '('])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_uppercase();
+    if head.is_empty() {
+        "—".to_string()
+    } else {
+        head
+    }
+}
+
+fn clean_audio_channels(raw: &str) -> String {
+    let head = raw.split('(').next().unwrap_or(raw).trim();
+    if head.eq_ignore_ascii_case("stereo") {
+        "2.0".to_string()
+    } else if head.eq_ignore_ascii_case("mono") {
+        "1.0".to_string()
+    } else {
+        head.to_string()
+    }
+}
+
+fn anime4k_preset_short_name(preset: &str, lang: UiLang) -> &'static str {
+    match preset {
+        "off" => tr(lang, "原始画质", "Original"),
+        "mode_a" => "Anime4K A",
+        "mode_b" => "Anime4K B",
+        "mode_c" => "Anime4K C",
+        "mode_aa" => "Anime4K A+A",
+        "mode_bb" => "Anime4K B+B",
+        "mode_ca" => "Anime4K C+A",
+        "mode_a_hq" => "Anime4K A HQ",
+        "mode_b_hq" => "Anime4K B HQ",
+        "mode_c_hq" => "Anime4K C HQ",
+        _ => "Anime4K",
+    }
+}
+
+fn tone_mapping_display_name(tm: &str) -> String {
+    let t = tm.trim();
+    let low = t.to_ascii_lowercase();
+    match low.as_str() {
+        "bt.2446a" => "BT.2446a".to_string(),
+        "mobius" => "Mobius".to_string(),
+        "reinhard" => "Reinhard".to_string(),
+        "hable" => "Hable".to_string(),
+        "clip" => "Clip".to_string(),
+        "" => "BT.2446a".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+pub(crate) fn format_telemetry_hud_line(
+    state: &TheaterPlayerState,
+    net_speed_label: &str,
+    cache_bytes_label: &str,
+    lang: UiLang,
+) -> String {
+    let m = &state.mpv_state;
+    let total_drops = m.frame_drop_count + m.decoder_frame_drop_count;
+    let fps_str = if m.video_fps > 0.0 {
+        format!("{:.1}", m.video_fps)
+    } else {
+        "—".to_string()
+    };
+    let buf_str = if cache_bytes_label.is_empty() {
+        format!("{:.1}s", m.cache_duration)
+    } else {
+        format!("{:.1}s ({})", m.cache_duration, cache_bytes_label)
+    };
+    let ping_str = state
+        .server_ping_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    match lang {
+        UiLang::Zh => format!(
+            "FPS {fps_str}  ·  网速 {net_speed_label}  ·  缓冲 {buf_str}  ·  丢帧 {total_drops}  ·  延迟 {ping_str}"
+        ),
+        UiLang::En => format!(
+            "FPS {fps_str}  ·  Speed {net_speed_label}  ·  Buffer {buf_str}  ·  Drops {total_drops}  ·  Ping {ping_str}"
+        ),
+    }
+}
+
+pub(crate) fn format_telemetry_video_line(m: &MpvStateSnapshot) -> String {
+    let res = if m.video_width > 0 && m.video_height > 0 {
+        format!("{}×{}", m.video_width, m.video_height)
+    } else {
+        "—".to_string()
+    };
+    let codec = if m.video_codec.trim().is_empty() {
+        "—".to_string()
+    } else {
+        short_video_codec(&m.video_codec)
+    };
+    if m.video_fps > 0.0 {
+        format!("{res} · {codec} · {:.2} fps", m.video_fps)
+    } else {
+        format!("{res} · {codec}")
+    }
+}
+
+pub(crate) fn format_telemetry_hwdec_line(m: &MpvStateSnapshot, lang: UiLang) -> String {
+    let hw_raw = m.hwdec_current.trim();
+    let hw = if hw_raw.is_empty()
+        || hw_raw.eq_ignore_ascii_case("no")
+        || hw_raw.eq_ignore_ascii_case("none")
+    {
+        tr(lang, "软解", "Software").to_string()
+    } else {
+        hw_raw.to_ascii_uppercase()
+    };
+
+    let prim = clean_color_token(&m.video_primaries);
+    let gamma = clean_color_token(&m.video_gamma);
+    match (prim.is_empty(), gamma.is_empty()) {
+        (false, false) => format!("{hw} · {prim} / {gamma}"),
+        (false, true) => format!("{hw} · {prim}"),
+        (true, false) => format!("{hw} · {gamma}"),
+        (true, true) => hw,
+    }
+}
+
+pub(crate) fn format_telemetry_audio_line(m: &MpvStateSnapshot) -> String {
+    let codec = if m.audio_codec.trim().is_empty() {
+        "—".to_string()
+    } else {
+        clean_audio_codec_name(&m.audio_codec)
+    };
+    let ch = clean_audio_channels(&m.audio_channels);
+    let head = if ch.is_empty() {
+        codec
+    } else {
+        format!("{codec} {ch}")
+    };
+    let kbps = (m.audio_bitrate / 1000.0).round() as u64;
+    if kbps > 0 {
+        format!("{head} · {kbps} kbps")
+    } else {
+        head
+    }
+}
+
+pub(crate) fn format_telemetry_network_line(
+    m: &MpvStateSnapshot,
+    net_speed_label: &str,
+    cache_bytes_label: &str,
+    lang: UiLang,
+) -> String {
+    let total_drops = m.frame_drop_count + m.decoder_frame_drop_count;
+    let buf_str = if cache_bytes_label.is_empty() {
+        format!("{:.1}s", m.cache_duration)
+    } else {
+        format!("{:.1}s ({})", m.cache_duration, cache_bytes_label)
+    };
+    match lang {
+        UiLang::Zh => format!("{net_speed_label} · {buf_str} · {total_drops} 丢帧"),
+        UiLang::En => format!("{net_speed_label} · {buf_str} · {total_drops} drops"),
+    }
+}
+
+pub(crate) fn format_telemetry_dualsub_line(
+    primary_sid: Option<i64>,
+    secondary_sid: Option<i64>,
+    secondary_ass_override: &str,
+    lang: UiLang,
+) -> String {
+    let pri = match (lang, primary_sid) {
+        (UiLang::Zh, Some(id)) => format!("主 #{id}"),
+        (UiLang::Zh, None) => "主 关".to_string(),
+        (UiLang::En, Some(id)) => format!("Primary #{id}"),
+        (UiLang::En, None) => "Primary Off".to_string(),
+    };
+    let sec = match (lang, secondary_sid) {
+        (UiLang::Zh, Some(id)) => {
+            let mode_tag = match secondary_ass_override.trim() {
+                "strip" => " (防重叠)",
+                "scale" => " (缩放)",
+                _ => "",
+            };
+            format!("次 #{id}{mode_tag}")
+        }
+        (UiLang::Zh, None) => "次 关".to_string(),
+        (UiLang::En, Some(id)) => {
+            let mode_tag = match secondary_ass_override.trim() {
+                "strip" => " (Clean)",
+                "scale" => " (Scaled)",
+                _ => "",
+            };
+            format!("Secondary #{id}{mode_tag}")
+        }
+        (UiLang::En, None) => "Secondary Off".to_string(),
+    };
+    format!("{pri} · {sec}")
+}
+
+pub(crate) fn format_telemetry_sync_line(m: &MpvStateSnapshot, lang: UiLang) -> String {
+    match lang {
+        UiLang::Zh => format!(
+            "主 {:.1}s · 次 {:.1}s · 音 {:.1}s",
+            m.sub_delay, m.secondary_sub_delay, m.audio_delay
+        ),
+        UiLang::En => format!(
+            "Pri {:.1}s · Sec {:.1}s · Aud {:.1}s",
+            m.sub_delay, m.secondary_sub_delay, m.audio_delay
+        ),
+    }
+}
+
+pub(crate) fn format_telemetry_quality_line(settings: &PlayerSettings, lang: UiLang) -> String {
+    let a4k = anime4k_preset_short_name(&settings.anime4k_preset, lang);
+    let tm = tone_mapping_display_name(&settings.tone_mapping);
+    let zoom_pct = ((2.0_f64.powf(settings.video_zoom) * 100.0).round() as i64).clamp(10, 400);
+    format!("{a4k} · {tm} · {zoom_pct}%")
 }
 
 fn title_has_codec_token(title: &str, codec_upper: &str) -> bool {
@@ -780,7 +1194,7 @@ pub fn compute_popover_available_rect(screen_rect: Rect, episodes_drawer_open: b
 
 fn compute_telemetry_hud_y(stage_rect: Rect, osd_visible: bool) -> f32 {
     if osd_visible {
-        stage_rect.min.y + 72.0
+        stage_rect.min.y + 68.0
     } else {
         stage_rect.min.y + 14.0
     }
@@ -789,9 +1203,9 @@ fn compute_telemetry_hud_y(stage_rect: Rect, osd_visible: bool) -> f32 {
 fn compute_stats_panel_y(stage_rect: Rect, osd_visible: bool, embedded: bool) -> f32 {
     if embedded {
         if osd_visible {
-            stage_rect.min.y + 114.0
+            stage_rect.min.y + 96.0
         } else {
-            stage_rect.min.y + 52.0
+            stage_rect.min.y + 40.0
         }
     } else {
         stage_rect.min.y + 82.0
@@ -924,9 +1338,204 @@ pub fn handle_theater_hotkeys(
     action
 }
 
+const OSD_CONTROL_HEIGHT: f32 = 32.0;
+
+fn osd_floating_icon_button(
+    ui: &mut Ui,
+    size: f32,
+    glyph: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let hovered = resp.hovered();
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("osd_float_hover"),
+        hovered,
+        0.12,
+    ));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg_alpha = if active {
+            48.0_f32.max(34.0 * hover_t)
+        } else {
+            34.0 * hover_t
+        };
+        if bg_alpha > 0.5 {
+            p.circle_filled(
+                rect.center(),
+                size * 0.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha.round() as u8),
+            );
+        }
+        let icon_sz = (size * 0.50).clamp(14.0, 18.0);
+        let fg = if active || hovered {
+            Color32::WHITE
+        } else {
+            CINEMA_INK
+        };
+        paint_icon(
+            ui,
+            rect.center() + vec2(0.0, 1.0),
+            glyph,
+            icon_sz,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+        );
+        paint_icon(ui, rect.center(), glyph, icon_sz, fg);
+        if active {
+            p.circle_filled(pos2(rect.center().x, rect.max.y - 2.5), 2.0, Color32::WHITE);
+        }
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn osd_floating_window_button(
+    ui: &mut Ui,
+    glyph: &str,
+    is_close: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let hovered = resp.hovered();
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("osd_win_hover"),
+        hovered,
+        0.12,
+    ));
+    if ui.is_rect_visible(rect) {
+        if hover_t > 0.01 {
+            let hover_bg = if is_close {
+                Color32::from_rgba_unmultiplied(217, 83, 79, (180.0 * hover_t).round() as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * hover_t).round() as u8)
+            };
+            ui.painter().circle_filled(rect.center(), size * 0.5, hover_bg);
+        }
+        let icon_sz = 13.5;
+        let fg = if hovered { Color32::WHITE } else { CINEMA_INK };
+        paint_icon(
+            ui,
+            rect.center() + vec2(0.0, 1.0),
+            glyph,
+            icon_sz,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+        );
+        paint_icon(ui, rect.center(), glyph, icon_sz, fg);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn osd_floating_route_button(
+    ui: &mut Ui,
+    ping_label: Option<&str>,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let Some(label) = ping_label else {
+        return osd_floating_icon_button(
+            ui,
+            OSD_CONTROL_HEIGHT,
+            regular::WIFI_HIGH,
+            active,
+            tooltip,
+        );
+    };
+
+    let fg_col = if active { Color32::WHITE } else { CINEMA_INK };
+    let icon_galley = ui.painter().layout_no_wrap(
+        regular::WIFI_HIGH.to_string(),
+        FontId::proportional(14.5),
+        fg_col,
+    );
+    let label_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.5, FontFamily::Monospace),
+        fg_col,
+    );
+    let icon_w = if icon_galley.mesh_bounds.is_positive() {
+        icon_galley.mesh_bounds.width()
+    } else {
+        icon_galley.size().x
+    };
+    let label_w = if label_galley.mesh_bounds.is_positive() {
+        label_galley.mesh_bounds.width()
+    } else {
+        label_galley.size().x
+    };
+    let gap = 5.0;
+    let content_w = icon_w + gap + label_w;
+    let w = (content_w + 18.0).max(OSD_CONTROL_HEIGHT);
+    let h = OSD_CONTROL_HEIGHT;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let hovered = resp.hovered();
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("osd_route_float_hover"),
+        hovered,
+        0.12,
+    ));
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg_alpha = if active {
+            48.0_f32.max(34.0 * hover_t)
+        } else {
+            34.0 * hover_t
+        };
+        if bg_alpha > 0.5 {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(16),
+                Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha.round() as u8),
+            );
+        }
+
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+
+        let icon_center = pos2(start_x + icon_w * 0.5, cy);
+        let icon_pos = if icon_galley.mesh_bounds.is_positive() {
+            icon_center - icon_galley.mesh_bounds.center().to_vec2()
+        } else {
+            icon_center - icon_galley.size() * 0.5
+        };
+        let ig_shadow = p.layout_no_wrap(
+            regular::WIFI_HIGH.to_string(),
+            FontId::proportional(14.5),
+            shadow_col,
+        );
+        p.galley(icon_pos + vec2(0.0, 1.0), ig_shadow, shadow_col);
+        p.galley(icon_pos, icon_galley, fg_col);
+
+        let label_center = pos2(start_x + icon_w + gap + label_w * 0.5, cy);
+        let label_pos = if label_galley.mesh_bounds.is_positive() {
+            label_center - label_galley.mesh_bounds.center().to_vec2()
+        } else {
+            label_center - label_galley.size() * 0.5
+        };
+        let lg_shadow = p.layout_no_wrap(
+            label.to_string(),
+            FontId::new(11.5, FontFamily::Monospace),
+            shadow_col,
+        );
+        p.galley(label_pos + vec2(0.0, 1.0), lg_shadow, shadow_col);
+        p.galley(label_pos, label_galley, fg_col);
+
+        if active {
+            p.circle_filled(pos2(rect.center().x, rect.max.y - 2.5), 2.0, Color32::WHITE);
+        }
+    }
+
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
 fn osd_icon_button(
     ui: &mut Ui,
-    cinema: &ThemeTokens,
+    _cinema: &ThemeTokens,
     size: f32,
     glyph: &str,
     active: bool,
@@ -941,19 +1550,17 @@ fn osd_icon_button(
     ));
     if ui.is_rect_visible(rect) {
         let bg = if active {
-            cinema_dock_btn_hover()
+            cinema_dock_btn_active()
         } else {
             cinema_dock_btn_fill().lerp_to_gamma(cinema_dock_btn_hover(), hover_t)
         };
-        let border = if active {
-            cinema.primary
+        let fg = if active || hovered {
+            Color32::WHITE
         } else {
-            cinema_border().lerp_to_gamma(cinema_border_strong(), hover_t)
+            CINEMA_INK
         };
-        let fg = CINEMA_INK;
-        ui.painter()
-            .circle(rect.center(), size * 0.5, bg, Stroke::new(1.0, border));
-        paint_icon(ui, rect.center(), glyph, size * 0.46, fg);
+        ui.painter().circle_filled(rect.center(), size * 0.5, bg);
+        paint_icon(ui, rect.center(), glyph, (size * 0.47).clamp(13.0, 16.0), fg);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
@@ -975,19 +1582,73 @@ fn osd_seek_step_button(
     ));
     if ui.is_rect_visible(rect) {
         let bg = cinema_dock_btn_fill().lerp_to_gamma(cinema_dock_btn_hover(), hover_t);
-        let border = cinema_border().lerp_to_gamma(cinema_border_strong(), hover_t);
-        ui.painter()
-            .circle(rect.center(), size * 0.5, bg, Stroke::new(1.0, border));
-        ui.painter().text(
+        ui.painter().circle_filled(rect.center(), size * 0.5, bg);
+        paint_centered_text(
+            ui,
             rect.center(),
-            Align2::CENTER_CENTER,
             label,
-            FontId::new(10.5, FontFamily::Monospace),
+            FontId::proportional(11.0),
             CINEMA_INK,
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+fn osd_volume_slider(ui: &mut Ui, cinema: &ThemeTokens, value: &mut f64) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, OSD_CONTROL_HEIGHT), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let pad_x = 6.0;
+    let track_x0 = rect.min.x + pad_x;
+    let track_x1 = (rect.max.x - pad_x).max(track_x0 + 1.0);
+    let mut changed = false;
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - track_x0) / (track_x1 - track_x0)).clamp(0.0, 1.0);
+            let next = (frac as f64 * 130.0).round();
+            if (next - *value).abs() >= 0.5 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let active_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+            resp.id.with("vol_hover"),
+            resp.hovered() || resp.dragged(),
+            0.12,
+        ));
+        let cy = rect.center().y;
+        let track_h = 3.5 + 1.0 * active_t;
+        let track_rect = Rect::from_min_max(
+            pos2(track_x0, cy - track_h * 0.5),
+            pos2(track_x1, cy + track_h * 0.5),
+        );
+        let cr = CornerRadius::same(3);
+        p.rect_filled(track_rect, cr, cinema.surface_highest);
+
+        let frac = (*value / 130.0).clamp(0.0, 1.0) as f32;
+        let thumb_x = track_x0 + (track_x1 - track_x0) * frac;
+        if thumb_x > track_x0 {
+            p.rect_filled(
+                Rect::from_min_max(track_rect.min, pos2(thumb_x, track_rect.max.y)),
+                cr,
+                cinema.primary,
+            );
+        }
+        let thumb_r = 4.8 + 1.2 * active_t;
+        p.circle(
+            pos2(thumb_x, cy),
+            thumb_r,
+            CINEMA_INK,
+            Stroke::new(1.5, cinema.primary),
+        );
+    }
+
+    changed
 }
 
 fn osd_pill_button(
@@ -998,49 +1659,53 @@ fn osd_pill_button(
     active: bool,
     accent_icon: bool,
 ) -> egui::Response {
-    let mut job = egui::text::LayoutJob::default();
     let icon_col = if accent_icon || active {
         cinema.primary
     } else {
         CINEMA_INK
     };
-    if let Some(g) = glyph {
-        job.append(
-            g,
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::proportional(13.5),
-                color: icon_col,
-                ..Default::default()
-            },
-        );
-        if !label.is_empty() {
-            job.append(
-                &format!("  {label}"),
-                0.0,
-                egui::TextFormat {
-                    font_id: FontId::proportional(12.5),
-                    color: CINEMA_INK,
-                    ..Default::default()
-                },
-            );
-        }
+    let icon_galley = glyph.map(|g| {
+        ui.painter()
+            .layout_no_wrap(g.to_string(), FontId::proportional(14.0), icon_col)
+    });
+    let label_galley = if label.is_empty() {
+        None
     } else {
-        job.append(
-            label,
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::proportional(12.5),
-                color: CINEMA_INK,
-                ..Default::default()
-            },
-        );
-    }
+        Some(
+            ui.painter()
+                .layout_no_wrap(label.to_string(), FontId::proportional(12.5), CINEMA_INK),
+        )
+    };
 
-    let galley = ui.painter().layout_job(job);
+    let icon_w = icon_galley
+        .as_ref()
+        .map(|g| {
+            if g.mesh_bounds.is_positive() {
+                g.mesh_bounds.width()
+            } else {
+                g.size().x
+            }
+        })
+        .unwrap_or(0.0);
+    let label_w = label_galley
+        .as_ref()
+        .map(|g| {
+            if g.mesh_bounds.is_positive() {
+                g.mesh_bounds.width()
+            } else {
+                g.size().x
+            }
+        })
+        .unwrap_or(0.0);
+    let gap = if icon_galley.is_some() && label_galley.is_some() {
+        6.0
+    } else {
+        0.0
+    };
+    let content_w = icon_w + gap + label_w;
     let pad_x = 12.0;
-    let w = (galley.size().x + pad_x * 2.0).max(32.0);
-    let h = (galley.size().y + 10.0).max(32.0);
+    let w = (content_w + pad_x * 2.0).max(OSD_CONTROL_HEIGHT);
+    let h = OSD_CONTROL_HEIGHT;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hovered = resp.hovered();
     let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
@@ -1052,35 +1717,32 @@ fn osd_pill_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if active {
-            cinema_dock_btn_hover()
+            cinema_dock_btn_active()
         } else {
             cinema_pill_fill().lerp_to_gamma(cinema_dock_btn_hover(), hover_t)
         };
-        let border = if active {
-            cinema.primary
-        } else {
-            cinema_border().lerp_to_gamma(cinema_border_strong(), hover_t)
-        };
-        p.rect(
-            rect,
-            CornerRadius::same(16),
-            bg,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
-        );
-        let inset = 6.0_f32.min(rect.width() * 0.25);
-        p.line_segment(
-            [
-                pos2(rect.min.x + inset, rect.min.y + 0.5),
-                pos2(rect.max.x - inset, rect.min.y + 0.5),
-            ],
-            Stroke::new(1.0, cinema_specular_rim()),
-        );
-        let text_pos = pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        p.galley(text_pos, galley, CINEMA_INK);
+        p.rect_filled(rect, CornerRadius::same(16), bg);
+
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        if let Some(ig) = icon_galley {
+            let icon_center = pos2(start_x + icon_w * 0.5, cy);
+            let draw_pos = if ig.mesh_bounds.is_positive() {
+                icon_center - ig.mesh_bounds.center().to_vec2()
+            } else {
+                icon_center - ig.size() * 0.5
+            };
+            p.galley(draw_pos, ig, icon_col);
+        }
+        if let Some(lg) = label_galley {
+            let label_center = pos2(start_x + icon_w + gap + label_w * 0.5, cy);
+            let draw_pos = if lg.mesh_bounds.is_positive() {
+                label_center - lg.mesh_bounds.center().to_vec2()
+            } else {
+                label_center - lg.size() * 0.5
+            };
+            p.galley(draw_pos, lg, CINEMA_INK);
+        }
     }
 
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1160,11 +1822,8 @@ pub fn render_theater_overlay(
 
     let scrub_id = Id::unique("theater_timeline_scrub_sec");
     let test_hover_id = Id::unique("theater_test_hover_fraction");
-    let ext_menu_id = Id::unique("theater_ext_menu_open");
     let scrub_active = ctx.data(|d| d.get_temp::<f64>(scrub_id)).is_some();
     let test_hover_frac = ctx.data(|d| d.get_temp::<f64>(test_hover_id));
-    let mut ext_menu_open = false;
-    let ext_menu_was_open = ctx.data(|d| d.get_temp::<bool>(ext_menu_id)).unwrap_or(false);
 
     let osd_visible = state.mpv_state.pause
         || state.active_popover != TheaterPopover::None
@@ -1173,7 +1832,6 @@ pub fn render_theater_overlay(
         || state.seek_preview.hover_time_sec.is_some()
         || test_hover_frac.is_some()
         || scrub_active
-        || ext_menu_was_open
         || !state.mpv_state.embedded
         || state.last_mouse_move_instant.elapsed() < Duration::from_millis(3200);
 
@@ -1207,6 +1865,11 @@ pub fn render_theater_overlay(
         state.active_popover == TheaterPopover::Audio,
         0.14,
     ));
+    let more_pop_t = ease_out_cubic(ctx.animate_bool_with_time(
+        Id::unique("theater_pop_more_t"),
+        state.active_popover == TheaterPopover::MoreMenu,
+        0.14,
+    ));
     let dual_pop_t = ease_out_cubic(ctx.animate_bool_with_time(
         Id::unique("theater_pop_dualsub_t"),
         state.active_popover == TheaterPopover::DualSub,
@@ -1217,10 +1880,21 @@ pub fn render_theater_overlay(
         ctx.set_cursor_icon(CursorIcon::None);
     }
 
-    // Continuous 60/120fps repaint while danmaku is scrolling/active, plus idle-hide timer wake
-    if settings.danmaku_enabled && !state.mpv_state.pause && !state.danmaku.items.is_empty() {
-        ctx.request_repaint();
-    } else if osd_visible
+    // Smart danmaku repaint scheduling: 120Hz smooth scroll ONLY while danmaku are actively
+    // on screen; during quiet scenes wake cleanly right before the next danmaku enters (zero busy-spin).
+    let danmaku_wake = if !state.mpv_state.pause {
+        next_danmaku_repaint_delay(state.mpv_state.time_pos, settings, &state.danmaku)
+    } else {
+        None
+    };
+    if let Some(delay) = danmaku_wake {
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+    }
+    if osd_visible
         && state.mpv_state.embedded
         && !state.mpv_state.pause
         && state.active_popover == TheaterPopover::None
@@ -1270,22 +1944,34 @@ pub fn render_theater_overlay(
         );
     }
 
-    // 2. Background click-to-pause / double-click-to-fullscreen (covers middle region between OSDs)
+    // 2. Background click-to-pause / double-click-to-fullscreen / drag-to-move window.
+    // When OSD is visible, cover the middle video stage between top & bottom OSD bars;
+    // when OSD is hidden, cover the entire stage so top/bottom edges are never drag dead-zones.
     let top_bar_h = 68.0;
     let bot_bar_h = 110.0;
-    let center_rect = Rect::from_min_max(
-        pos2(stage_rect.min.x, stage_rect.min.y + top_bar_h),
-        pos2(
-            stage_rect.max.x,
-            (stage_rect.max.y - bot_bar_h).max(stage_rect.min.y + top_bar_h + 20.0),
-        ),
-    );
+    let stage_interact_rect = if osd_visible {
+        Rect::from_min_max(
+            pos2(stage_rect.min.x, stage_rect.min.y + top_bar_h),
+            pos2(
+                stage_rect.max.x,
+                (stage_rect.max.y - bot_bar_h).max(stage_rect.min.y + top_bar_h + 20.0),
+            ),
+        )
+    } else {
+        stage_rect
+    };
     let bg_resp = ui.interact(
-        center_rect,
+        stage_interact_rect,
         Id::unique("theater_center_surface_interact"),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
-    if bg_resp.double_clicked() {
+    if !state.is_fullscreen
+        && state.active_popover == TheaterPopover::None
+        && !state.danmaku.drawer_open
+        && bg_resp.drag_started_by(PointerButton::Primary)
+    {
+        action = TheaterAction::StartWindowDrag;
+    } else if bg_resp.double_clicked() {
         action = TheaterAction::ToggleFullscreen;
     } else if bg_resp.clicked() {
         if state.active_popover != TheaterPopover::None {
@@ -1295,10 +1981,10 @@ pub fn render_theater_overlay(
         }
     }
 
-    // Derived playback metrics
+    // Derived playback metrics (cached across frames to avoid per-frame JSON allocations)
     let duration = state.mpv_state.duration.max(1.0);
-    let (audio_tracks, sub_tracks) = parse_tracks(&state.mpv_state.track_list);
-    let chapters = parse_chapters(&state.mpv_state.chapter_list, duration);
+    let (audio_tracks, sub_tracks) = cached_parse_tracks(&ctx, &state.mpv_state.track_list);
+    let chapters = cached_parse_chapters(&ctx, &state.mpv_state.chapter_list, duration);
     let active_primary_sid = state.mpv_state.primary_sid.or_else(|| {
         sub_tracks
             .iter()
@@ -1323,51 +2009,38 @@ pub fn render_theater_overlay(
         .map(|i| i + 1 < state.episodes.len())
         .unwrap_or(false);
 
-    // 3. Permanent Top-Left Telemetry HUD Pill (ALWAYS visible during embedded playback, dark cinema glass)
+    // 3. Floating Borderless Top-Left Telemetry Row (monospace with soft dark drop shadow)
     if state.mpv_state.embedded {
         let hud_y = compute_telemetry_hud_y(stage_rect, osd_visible);
         Area::new(Id::unique("theater_permanent_telemetry_hud"))
             .order(Order::Middle)
             .interactable(false)
-            .fixed_pos(pos2(stage_rect.min.x + 16.0, hud_y))
+            .fixed_pos(pos2(stage_rect.min.x + 18.0, hud_y))
             .show(&ctx, |ui| {
-                Frame::new()
-                    .fill(cinema_obs_tint())
-                    .stroke(Stroke::new(1.0, cinema_border()))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        let fps_str = if state.mpv_state.video_fps > 0.0 {
-                            format!("{:.1}", state.mpv_state.video_fps)
-                        } else {
-                            "—".to_string()
-                        };
-                        let buf_str = if cache_bytes_label.is_empty() {
-                            format!("{:.1}s", state.mpv_state.cache_duration)
-                        } else {
-                            format!("{:.1}s ({})", state.mpv_state.cache_duration, cache_bytes_label)
-                        };
-                        let ping_str = state
-                            .server_ping_ms
-                            .map(|ms| format!("{ms} ms"))
-                            .unwrap_or_else(|| "—".to_string());
-                        let hud_line = format!(
-                            "FPS {fps_str}  |  {}: {net_speed_label}  |  {}: {buf_str}  |  {}: {total_drops}  |  {}: {ping_str}",
-                            tr(lang, "网速", "Speed"),
-                            tr(lang, "缓冲", "Buffer"),
-                            tr(lang, "丢帧", "Drops"),
-                            tr(lang, "延迟", "Ping"),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(hud_line)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(CINEMA_INK),
-                            )
-                            .extend(),
-                        );
-                    });
+                let hud_line = format_telemetry_hud_line(
+                    state,
+                    &net_speed_label,
+                    &cache_bytes_label,
+                    lang,
+                );
+                let hud_font = FontId::new(11.0, FontFamily::Monospace);
+                let measure = ui
+                    .painter()
+                    .layout_no_wrap(hud_line.clone(), hud_font.clone(), CINEMA_INK);
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(measure.size().x + 2.0, measure.size().y + 2.0),
+                    Sense::hover(),
+                );
+                if ui.is_rect_visible(rect) {
+                    paint_shadowed_galley(
+                        ui.painter(),
+                        rect.min,
+                        &hud_line,
+                        hud_font,
+                        CINEMA_INK,
+                        175,
+                    );
+                }
             });
     }
 
@@ -1526,131 +2199,155 @@ pub fn render_theater_overlay(
             });
     }
 
-    // 6. Optional Nerd Stats Panel (Tab, dark cinema glass)
+    // 6. Infuse-Style Two-Column Dark Liquid Glass Telemetry Card (Tab)
     if state.show_stats {
         let stats_y = compute_stats_panel_y(stage_rect, osd_visible, state.mpv_state.embedded);
+        let stats_tokens = cinema_popover_tokens(on_opaque_canvas);
         let stats_area = Area::new(Id::unique("theater_nerd_stats_panel"))
             .order(Order::Middle)
             .fixed_pos(pos2(stage_rect.min.x + 16.0, stats_y))
             .show(&ctx, |ui| {
-                Frame::new()
-                    .fill(cinema_obs_tint())
-                    .stroke(Stroke::new(1.0, cinema_border()))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(326.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "MPV 实时硬解遥测 (Tab)",
-                                    "MPV Live Telemetry (Tab)",
-                                ))
-                                .size(12.0)
-                                .strong()
-                                .color(CINEMA_INK),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                badge_pill(
-                                    ui,
-                                    cinema.active_bg,
-                                    CINEMA_INK,
-                                    if settings.hdr_passthrough {
-                                        tr(lang, "HDR 直通", "HDR Passthrough")
-                                    } else {
-                                        "HDR -> SDR"
-                                    },
-                                );
-                            });
-                        });
+                frosted_glass_frame(
+                    ui,
+                    &stats_tokens,
+                    radii::LG,
+                    Some(stats_tokens.glass_strong_tint),
+                    on_opaque_canvas,
+                    |ui| {
+                        Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                            ui.set_width(336.0);
+                            ui.spacing_mut().item_spacing.y = 7.0;
 
-                        let m = &state.mpv_state;
-                        let lines = [
-                            format!(
-                                "{}: {}x{} · {} @ {:.2} fps",
-                                tr(lang, "视频", "Video"),
-                                m.video_width,
-                                m.video_height,
-                                if m.video_codec.is_empty() { "-" } else { &m.video_codec },
-                                m.video_fps
-                            ),
-                            format!(
-                                "{}: {} · {}: {} / {}",
-                                tr(lang, "硬解", "HWDec"),
-                                if m.hwdec_current.is_empty() { "soft" } else { &m.hwdec_current },
-                                tr(lang, "色彩", "Color"),
-                                if m.video_primaries.is_empty() { "-" } else { &m.video_primaries },
-                                if m.video_gamma.is_empty() { "-" } else { &m.video_gamma }
-                            ),
-                            format!(
-                                "{}: {} ({}) · {} kbps",
-                                tr(lang, "音频", "Audio"),
-                                if m.audio_codec.is_empty() { "-" } else { &m.audio_codec },
-                                if m.audio_channels.is_empty() { "-" } else { &m.audio_channels },
-                                (m.audio_bitrate / 1000.0).round() as u64
-                            ),
-                            format!(
-                                "{}: {} · {}: {:.1}s{} · {}: {} / {}",
-                                tr(lang, "网速", "Speed"),
-                                net_speed_label,
-                                tr(lang, "缓冲", "Buffer"),
-                                m.cache_duration,
-                                if cache_bytes_label.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" ({cache_bytes_label})")
-                                },
-                                tr(lang, "丢帧", "Drops"),
-                                m.frame_drop_count,
-                                m.decoder_frame_drop_count
-                            ),
-                            format!(
-                                "{}: Pri {:?} · Sec {:?} ({})",
-                                tr(lang, "双字幕", "Dual Sub"),
-                                active_primary_sid,
-                                m.secondary_sid,
-                                settings.secondary_sub_ass_override
-                            ),
-                            format!(
-                                "{}: Pri {:.1}s · Sec {:.1}s · Audio {:.1}s",
-                                tr(lang, "同步", "Sync"),
-                                m.sub_delay,
-                                m.secondary_sub_delay,
-                                m.audio_delay
-                            ),
-                            format!(
-                                "{}: {} · {} · Zoom {:.2}",
-                                tr(lang, "画质", "Video"),
-                                settings.anime4k_preset,
-                                settings.tone_mapping,
-                                settings.video_zoom
-                            ),
-                        ];
-                        for l in lines {
-                            ui.label(
-                                RichText::new(l)
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(CINEMA_INK.gamma_multiply(0.88)),
-                            );
-                        }
-                        if let Some(ref ps) = state.proxy_stats {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Proxy: {} · {}x workers ({}) · {}",
-                                    ps.origin_mode,
-                                    ps.effective_concurrency,
-                                    ps.active_workers,
-                                    format_bytes_label(ps.buffered_bytes)
-                                ))
-                                .size(10.5)
-                                .monospace()
-                                .color(cinema.primary),
-                            );
-                        }
-                    });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "实时遥测", "Live Telemetry"))
+                                        .font(crate::ui::fonts::medium_font(12.5))
+                                        .color(CINEMA_INK),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(radii::SM as u8))
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(if settings.hdr_passthrough {
+                                                    tr(lang, "HDR 直通", "HDR Passthrough")
+                                                } else {
+                                                    "HDR -> SDR"
+                                                })
+                                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                                .color(CINEMA_INK),
+                                            );
+                                        });
+                                });
+                            });
+
+                            hairline_separator(ui, &stats_tokens);
+
+                            let m = &state.mpv_state;
+                            let mut rows: Vec<(&str, String)> = vec![
+                                (tr(lang, "视频", "Video"), format_telemetry_video_line(m)),
+                                (
+                                    tr(lang, "硬解", "HWDec"),
+                                    format_telemetry_hwdec_line(m, lang),
+                                ),
+                                (tr(lang, "音频", "Audio"), format_telemetry_audio_line(m)),
+                                (
+                                    tr(lang, "网络", "Network"),
+                                    format_telemetry_network_line(
+                                        m,
+                                        &net_speed_label,
+                                        &cache_bytes_label,
+                                        lang,
+                                    ),
+                                ),
+                                (
+                                    tr(lang, "双字幕", "Dual Sub"),
+                                    format_telemetry_dualsub_line(
+                                        active_primary_sid,
+                                        m.secondary_sid,
+                                        &settings.secondary_sub_ass_override,
+                                        lang,
+                                    ),
+                                ),
+                                (
+                                    tr(lang, "同步", "Sync"),
+                                    format_telemetry_sync_line(m, lang),
+                                ),
+                                (
+                                    tr(lang, "画质", "Quality"),
+                                    format_telemetry_quality_line(settings, lang),
+                                ),
+                            ];
+                            if let Some(ref ps) = state.proxy_stats {
+                                let buf_lbl = format_bytes_label(ps.buffered_bytes);
+                                let workers_txt = match lang {
+                                    UiLang::Zh => format!(
+                                        "{} · {} 并发 ({} 活跃){}",
+                                        ps.origin_mode,
+                                        ps.effective_concurrency,
+                                        ps.active_workers,
+                                        if buf_lbl.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {buf_lbl}")
+                                        }
+                                    ),
+                                    UiLang::En => format!(
+                                        "{} · {}x workers ({} active){}",
+                                        ps.origin_mode,
+                                        ps.effective_concurrency,
+                                        ps.active_workers,
+                                        if buf_lbl.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {buf_lbl}")
+                                        }
+                                    ),
+                                };
+                                rows.push((tr(lang, "代理", "Proxy"), workers_txt));
+                            }
+
+                            let label_w = 76.0_f32;
+                            let value_w = (ui.available_width() - label_w - 8.0).max(120.0);
+                            for (lbl, val) in rows {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.allocate_ui_with_layout(
+                                        vec2(label_w, 16.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(lbl)
+                                                    .size(11.5)
+                                                    .color(CINEMA_MUTED),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        vec2(value_w, 16.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(val)
+                                                        .font(FontId::new(
+                                                            11.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(CINEMA_INK),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                    },
+                );
             });
         ctx.data_mut(|d| {
             d.insert_temp(last_stats_rect_id, stats_area.response.rect);
@@ -1790,7 +2487,7 @@ pub fn render_theater_overlay(
             None
         };
 
-        // --- TOP OSD ---
+        // --- TOP OSD (Apple TV+ / Infuse Minimalist Borderless Floating Header) ---
         Area::new(Id::unique("theater_top_osd"))
             .order(Order::Middle)
             .interactable(osd_visible)
@@ -1799,16 +2496,14 @@ pub fn render_theater_overlay(
                 ui.set_opacity(osd_t);
                 let bar_w = stage_rect.width();
                 let bar_rect = Rect::from_min_size(stage_rect.min, vec2(bar_w, top_bar_h));
-                let grad_rect = Rect::from_min_size(stage_rect.min, vec2(bar_w, top_bar_h + 36.0));
-                paint_osd_gradient(
-                    ui,
-                    grad_rect,
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 236),
-                    Color32::TRANSPARENT,
-                );
+                let grad_rect = Rect::from_min_size(stage_rect.min, vec2(bar_w, top_bar_h + 44.0));
+                paint_top_cinema_vignette(ui, grad_rect, osd_t);
                 if let Some(et) = edge_tint {
                     paint_osd_gradient(ui, grad_rect, et, Color32::TRANSPARENT);
                 }
+                // Allocate the bar rect FIRST (matching topbar.rs) so `Sense::hover()` never
+                // occludes `theater_top_osd_drag` in widget hit-test order.
+                let _ = ui.allocate_rect(bar_rect, Sense::hover());
                 if !state.is_fullscreen && osd_visible {
                     let drag_resp = ui.interact(
                         bar_rect,
@@ -1816,19 +2511,13 @@ pub fn render_theater_overlay(
                         Sense::click_and_drag(),
                     );
                     if drag_resp.drag_started_by(PointerButton::Primary) {
-                        ctx.send_viewport_cmd_to(
-                            egui::ViewportId::ROOT,
-                            ViewportCommand::StartDrag,
-                        );
-                    }
-                    if drag_resp.double_clicked() {
+                        action = TheaterAction::StartWindowDrag;
+                    } else if drag_resp.double_clicked() {
                         action = TheaterAction::ToggleMaximizeWindow;
                     }
                 }
 
-                let compact_top = bar_w < 1360.0;
-                let medium_compact_top = bar_w < 1040.0;
-                let ultra_compact_top = bar_w < 840.0;
+                let ultra_compact_top = bar_w < 720.0;
                 let bar_inner_rect = Rect::from_min_max(
                     pos2(stage_rect.min.x + 16.0, stage_rect.min.y + 10.0),
                     pos2(
@@ -1836,33 +2525,31 @@ pub fn render_theater_overlay(
                         stage_rect.min.y + top_bar_h - 4.0,
                     ),
                 );
-                let _ = ui.allocate_rect(
-                    Rect::from_min_size(stage_rect.min, vec2(bar_w, top_bar_h)),
-                    Sense::hover(),
-                );
 
-                // Step 1: Render `< 返回` pill on far left
+                // Step 1: Borderless floating `←` Back button on far left
                 let mut back_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(bar_inner_rect)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                let back_resp = osd_pill_button(
+                let back_resp = osd_floating_icon_button(
                     &mut back_ui,
-                    &cinema,
-                    Some(regular::ARROW_LEFT),
+                    OSD_CONTROL_HEIGHT,
+                    regular::ARROW_LEFT,
+                    false,
                     tr(lang, "返回", "Back"),
-                    false,
-                    false,
                 );
                 if back_resp.clicked() {
                     action = TheaterAction::ExitPlayer;
                 }
                 let back_right_x = back_resp.rect.max.x;
 
-                // Step 2: Render right-aligned controls first and measure their exact leftmost X
+                // Step 2: Streamlined right cluster (Route/Ping, Danmaku, Episodes, `⋯`, and `— □ ×`)
                 let right_avail_rect = Rect::from_min_max(
-                    pos2((back_right_x + 10.0).min(bar_inner_rect.max.x - 40.0), bar_inner_rect.min.y),
+                    pos2(
+                        (back_right_x + 10.0).min(bar_inner_rect.max.x - 40.0),
+                        bar_inner_rect.min.y,
+                    ),
                     bar_inner_rect.max,
                 );
                 let mut right_min_x = bar_inner_rect.max.x;
@@ -1879,24 +2566,20 @@ pub fn render_theater_overlay(
                     right_ui.set_clip_rect(right_avail_rect);
                     right_ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Frameless window controls (— □ ×) when non-fullscreen
+                    // Minimalist borderless window controls (— □ ×) when non-fullscreen
                     if !state.is_fullscreen {
-                        let r_close = osd_icon_button(
+                        let r_close = osd_floating_window_button(
                             &mut right_ui,
-                            &cinema,
-                            28.0,
                             regular::X,
-                            false,
+                            true,
                             tr(lang, "关闭窗口", "Close Window"),
                         );
                         track_right(&r_close);
                         if r_close.clicked() {
                             action = TheaterAction::CloseWindow;
                         }
-                        let r_max = osd_icon_button(
+                        let r_max = osd_floating_window_button(
                             &mut right_ui,
-                            &cinema,
-                            28.0,
                             regular::SQUARE,
                             false,
                             tr(lang, "最大化 / 还原", "Maximize / Restore"),
@@ -1905,10 +2588,8 @@ pub fn render_theater_overlay(
                         if r_max.clicked() {
                             action = TheaterAction::ToggleMaximizeWindow;
                         }
-                        let r_min = osd_icon_button(
+                        let r_min = osd_floating_window_button(
                             &mut right_ui,
-                            &cinema,
-                            28.0,
                             regular::MINUS,
                             false,
                             tr(lang, "最小化", "Minimize"),
@@ -1917,174 +2598,47 @@ pub fn render_theater_overlay(
                         if r_min.clicked() {
                             action = TheaterAction::MinimizeWindow;
                         }
+                        right_ui.add_space(4.0);
                     }
 
-                    // 剧集列表 Drawer Toggle
-                    let ep_drawer_btn = if ultra_compact_top {
-                        osd_icon_button(
-                            &mut right_ui,
-                            &cinema,
-                            30.0,
-                            regular::FILM_SLATE,
-                            state.episodes_drawer_open,
-                            tr(lang, "剧集列表", "Episode Drawer"),
-                        )
-                    } else {
-                        osd_pill_button(
-                            &mut right_ui,
-                            &cinema,
-                            Some(regular::FILM_SLATE),
-                            tr(lang, "剧集列表", "Episodes"),
-                            state.episodes_drawer_open,
-                            state.episodes_drawer_open,
-                        )
-                    };
+                    // `⋯` More Tools Liquid Glass Menu trigger
+                    let more_btn = osd_floating_icon_button(
+                        &mut right_ui,
+                        OSD_CONTROL_HEIGHT,
+                        regular::DOTS_THREE,
+                        state.active_popover == TheaterPopover::MoreMenu,
+                        tr(lang, "更多工具", "More Tools"),
+                    );
+                    track_right(&more_btn);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            Id::unique("theater_anchor_more_menu"),
+                            pos2(more_btn.rect.max.x, more_btn.rect.max.y + 6.0),
+                        );
+                    });
+                    if more_btn.clicked() {
+                        state.active_popover =
+                            if state.active_popover == TheaterPopover::MoreMenu {
+                                TheaterPopover::None
+                            } else {
+                                TheaterPopover::MoreMenu
+                            };
+                    }
+
+                    // Episodes Drawer Toggle
+                    let ep_drawer_btn = osd_floating_icon_button(
+                        &mut right_ui,
+                        OSD_CONTROL_HEIGHT,
+                        regular::FILM_SLATE,
+                        state.episodes_drawer_open,
+                        tr(lang, "剧集列表", "Episodes"),
+                    );
                     track_right(&ep_drawer_btn);
                     if ep_drawer_btn.clicked() {
                         state.episodes_drawer_open = !state.episodes_drawer_open;
                     }
 
-                    // Pop Out / Embed
-                    let popout_tip = if state.mpv_state.embedded {
-                        tr(lang, "独立窗口播放", "Pop Out MPV Window")
-                    } else {
-                        tr(lang, "切回窗口内嵌", "Switch Back to Embedded")
-                    };
-                    let popout_glyph = if state.mpv_state.embedded {
-                        regular::ARROW_SQUARE_OUT
-                    } else {
-                        regular::ARROW_SQUARE_IN
-                    };
-                    let popout_resp = if compact_top {
-                        osd_icon_button(
-                            &mut right_ui,
-                            &cinema,
-                            30.0,
-                            popout_glyph,
-                            !state.mpv_state.embedded,
-                            popout_tip,
-                        )
-                    } else {
-                        let lbl = if state.mpv_state.embedded {
-                            tr(lang, "独立窗口", "Pop Out")
-                        } else {
-                            tr(lang, "切回内嵌", "Embed")
-                        };
-                        osd_pill_button(
-                            &mut right_ui,
-                            &cinema,
-                            Some(popout_glyph),
-                            lbl,
-                            false,
-                            false,
-                        )
-                    };
-                    track_right(&popout_resp);
-                    if popout_resp.clicked() {
-                        action = TheaterAction::TogglePopout;
-                    }
-
-                    // External Player Menu
-                    let ext_btn = if compact_top {
-                        osd_icon_button(
-                            &mut right_ui,
-                            &cinema,
-                            30.0,
-                            regular::MONITOR_PLAY,
-                            false,
-                            tr(lang, "外部播放器", "External Player"),
-                        )
-                    } else {
-                        osd_pill_button(
-                            &mut right_ui,
-                            &cinema,
-                            Some(regular::MONITOR_PLAY),
-                            tr(lang, "外部", "External"),
-                            false,
-                            false,
-                        )
-                    };
-                    track_right(&ext_btn);
-                    let ext_popup = Popup::menu(&ext_btn).show(|ui| {
-                        ui.set_min_width(176.0);
-                        if ui
-                            .button(tr(
-                                lang,
-                                "PotPlayer（带进度续播）",
-                                "PotPlayer (Resume)",
-                            ))
-                            .clicked()
-                        {
-                            action = TheaterAction::LaunchExternal("potplayer".into());
-                            ui.close();
-                        }
-                        if ui
-                            .button(tr(lang, "系统 MPV", "External MPV"))
-                            .clicked()
-                        {
-                            action = TheaterAction::LaunchExternal("mpv".into());
-                            ui.close();
-                        }
-                        if ui
-                            .button(tr(lang, "VLC 播放器", "VLC Media Player"))
-                            .clicked()
-                        {
-                            action = TheaterAction::LaunchExternal("vlc".into());
-                            ui.close();
-                        }
-                    });
-                    if ext_popup.is_some() {
-                        ext_menu_open = true;
-                    }
-
-                    // PiP (440x248)
-                    let pip_resp = osd_icon_button(
-                        &mut right_ui,
-                        &cinema,
-                        30.0,
-                        regular::PICTURE_IN_PICTURE,
-                        state.is_pip,
-                        tr(lang, "迷你画中画 (440x248)", "Mini PiP (440x248)"),
-                    );
-                    track_right(&pip_resp);
-                    if pip_resp.clicked() {
-                        action = TheaterAction::TogglePip;
-                    }
-
-                    // Always on top / Pin
-                    let pin_glyph = if state.always_on_top {
-                        regular::PUSH_PIN
-                    } else {
-                        regular::PUSH_PIN_SLASH
-                    };
-                    let pin_resp = osd_icon_button(
-                        &mut right_ui,
-                        &cinema,
-                        30.0,
-                        pin_glyph,
-                        state.always_on_top,
-                        tr(lang, "窗口置顶", "Always on Top"),
-                    );
-                    track_right(&pin_resp);
-                    if pin_resp.clicked() {
-                        action = TheaterAction::ToggleAlwaysOnTop;
-                    }
-
-                    // Nerd Stats (Tab)
-                    let stats_resp = osd_icon_button(
-                        &mut right_ui,
-                        &cinema,
-                        30.0,
-                        regular::ACTIVITY,
-                        state.show_stats,
-                        tr(lang, "实时硬解遥测 (Tab)", "Live Telemetry (Tab)"),
-                    );
-                    track_right(&stats_resp);
-                    if stats_resp.clicked() {
-                        state.show_stats = !state.show_stats;
-                    }
-
-                    // Danmaku toggle / drawer
+                    // Danmaku Drawer Toggle
                     let dm_active = settings.danmaku_enabled || state.danmaku.drawer_open;
                     let dm_tip = if state.danmaku.items.is_empty() {
                         tr(lang, "弹幕设置与搜索", "Danmaku & Filters").to_string()
@@ -2095,111 +2649,31 @@ pub fn render_theater_overlay(
                             state.danmaku.items.len()
                         )
                     };
-                    let dm_btn = if medium_compact_top {
-                        osd_icon_button(
-                            &mut right_ui,
-                            &cinema,
-                            30.0,
-                            regular::CHAT_TEARDROP_TEXT,
-                            dm_active,
-                            &dm_tip,
-                        )
-                    } else {
-                        let dm_lbl = if state.danmaku.items.is_empty() {
-                            tr(lang, "弹幕", "Danmaku").to_string()
-                        } else {
-                            format!(
-                                "{} ({})",
-                                tr(lang, "弹幕", "Danmaku"),
-                                state.danmaku.items.len()
-                            )
-                        };
-                        osd_pill_button(
-                            &mut right_ui,
-                            &cinema,
-                            Some(regular::CHAT_TEARDROP_TEXT),
-                            &dm_lbl,
-                            dm_active,
-                            dm_active,
-                        )
-                    };
+                    let dm_btn = osd_floating_icon_button(
+                        &mut right_ui,
+                        OSD_CONTROL_HEIGHT,
+                        regular::CHAT_TEARDROP_TEXT,
+                        dm_active,
+                        &dm_tip,
+                    );
                     track_right(&dm_btn);
                     if dm_btn.clicked() {
                         state.danmaku.drawer_open = !state.danmaku.drawer_open;
                     }
 
-                    // Other Sources
-                    let src_resp = if compact_top {
-                        osd_icon_button(
-                            &mut right_ui,
-                            &cinema,
-                            30.0,
-                            regular::GLOBE,
-                            false,
-                            tr(lang, "其他服务器片源", "Other Sources"),
-                        )
-                    } else {
-                        osd_pill_button(
-                            &mut right_ui,
-                            &cinema,
-                            Some(regular::GLOBE),
-                            tr(lang, "换源", "Sources"),
-                            false,
-                            false,
-                        )
-                    };
-                    track_right(&src_resp);
-                    if src_resp.clicked() {
-                        action = TheaterAction::OpenOtherSources;
-                    }
-
-                    // Local media shortcut
-                    let local_resp = osd_icon_button(
-                        &mut right_ui,
-                        &cinema,
-                        30.0,
-                        regular::FILM_STRIP,
-                        false,
-                        tr(lang, "打开本地 / 原盘", "Open Local / Disc"),
-                    );
-                    track_right(&local_resp);
-                    if local_resp.clicked() {
-                        action = TheaterAction::OpenLocalMedia;
-                    }
-
-                    // Route Switch trigger (if server present)
+                    // Route / Ping trigger (compact ping only — server name shown ONLY in tooltip & left meta)
                     if let Some(srv) = server {
-                        let route_btn = if ultra_compact_top {
-                            osd_icon_button(
-                                &mut right_ui,
-                                &cinema,
-                                30.0,
-                                regular::WIFI_HIGH,
-                                state.active_popover == TheaterPopover::RouteSwitch,
-                                &srv.name,
-                            )
-                        } else {
-                            let short_srv: String = srv.name.chars().take(10).collect();
-                            let ping_txt = state
-                                .server_ping_ms
-                                .map(|m| {
-                                    if compact_top {
-                                        format!("{m}ms")
-                                    } else {
-                                        format!("{short_srv} · {m}ms")
-                                    }
-                                })
-                                .unwrap_or(short_srv);
-                            osd_pill_button(
-                                &mut right_ui,
-                                &cinema,
-                                Some(regular::WIFI_HIGH),
-                                &ping_txt,
-                                state.active_popover == TheaterPopover::RouteSwitch,
-                                false,
-                            )
-                            .on_hover_text(&srv.name)
+                        let ping_txt = state.server_ping_ms.map(|m| format!("{m}ms"));
+                        let route_tip = match state.server_ping_ms {
+                            Some(m) => format!("{} ({m}ms)", srv.name),
+                            None => srv.name.clone(),
                         };
+                        let route_btn = osd_floating_route_button(
+                            &mut right_ui,
+                            ping_txt.as_deref(),
+                            state.active_popover == TheaterPopover::RouteSwitch,
+                            &route_tip,
+                        );
                         track_right(&route_btn);
                         ctx.data_mut(|d| {
                             d.insert_temp(
@@ -2221,7 +2695,7 @@ pub fn render_theater_overlay(
                     }
                 }
 
-                // Step 3: Strictly bound left Title + Stream Pill + Meta Line within [back_right_x + 12, right_min_x - 16]
+                // Step 3: Left Cluster — Title (generous flex width) + Concise Quality Badge + Single-line Subtitle
                 let left_max_x = (right_min_x - 16.0).max(back_right_x + 48.0);
                 let left_info_rect = Rect::from_min_max(
                     pos2(back_right_x + 12.0, bar_inner_rect.min.y),
@@ -2237,22 +2711,20 @@ pub fn render_theater_overlay(
                     left_ui.spacing_mut().item_spacing.y = 3.0;
                     let left_w = left_info_rect.width();
 
-                    // Row 1: Title + Stream Status Pill (flex/truncated, zero overlap)
-                    let row1_rect = Rect::from_min_size(
-                        left_info_rect.min,
-                        vec2(left_w, 24.0),
-                    );
+                    let row1_rect = Rect::from_min_size(left_info_rect.min, vec2(left_w, 24.0));
                     let mut row1_ui = left_ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(row1_rect)
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     row1_ui.set_clip_rect(row1_rect);
-                    row1_ui.spacing_mut().item_spacing.x = 8.0;
+                    row1_ui.spacing_mut().item_spacing.x = 10.0;
 
                     let show_stream_pill = !ultra_compact_top && left_w >= 180.0;
                     let title_cap_w = if show_stream_pill {
-                        (left_w * 0.48).clamp(84.0, 290.0)
+                        (left_w * 0.62)
+                            .clamp(160.0, 520.0)
+                            .min((left_w - 88.0).max(84.0))
                     } else {
                         left_w
                     };
@@ -2264,17 +2736,36 @@ pub fn render_theater_overlay(
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     title_ui.set_clip_rect(title_rect_box);
-                    let title_resp = title_ui.add(
-                        egui::Label::new(
-                            RichText::new(&state.title)
-                                .size(15.5)
-                                .strong()
-                                .color(CINEMA_INK),
-                        )
-                        .truncate()
-                        .selectable(false),
+                    let title_font = crate::ui::fonts::medium_font(15.0);
+                    let mut title_job = egui::text::LayoutJob::simple_singleline(
+                        state.title.clone(),
+                        title_font,
+                        CINEMA_INK,
                     );
-                    let used_title_w = title_resp.rect.width().min(title_cap_w);
+                    title_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(title_cap_w);
+                    let title_galley = title_ui.painter().layout_job(title_job);
+                    let used_title_w = title_galley.size().x.ceil().min(title_cap_w);
+                    let (t_alloc, _) = title_ui.allocate_exact_size(
+                        vec2(used_title_w.max(1.0), 22.0),
+                        Sense::hover(),
+                    );
+                    if title_ui.is_rect_visible(t_alloc) {
+                        let draw_y = t_alloc.center().y - title_galley.size().y * 0.5;
+                        let mut shadow_job = (*title_galley.job).clone();
+                        let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+                        for sec in &mut shadow_job.sections {
+                            sec.format.color = shadow_col;
+                        }
+                        let shadow_galley = title_ui.painter().layout_job(shadow_job);
+                        title_ui.painter().galley(
+                            pos2(t_alloc.min.x, draw_y + 1.0),
+                            shadow_galley,
+                            shadow_col,
+                        );
+                        title_ui
+                            .painter()
+                            .galley(pos2(t_alloc.min.x, draw_y), title_galley, CINEMA_INK);
+                    }
                     let _ = row1_ui.allocate_exact_size(vec2(used_title_w, 22.0), Sense::hover());
 
                     if show_stream_pill {
@@ -2282,50 +2773,35 @@ pub fn render_theater_overlay(
                         if rem_for_pill >= 72.0 {
                             let stream_label = build_stream_status_label(state, settings, lang);
                             let pill_max_w = rem_for_pill.min(280.0);
-                            let pill_box = Rect::from_min_size(
-                                row1_ui.cursor().min,
-                                vec2(pill_max_w, 22.0),
-                            );
+                            let pill_box =
+                                Rect::from_min_size(row1_ui.cursor().min, vec2(pill_max_w, 22.0));
                             let mut pill_ui = row1_ui.new_child(
                                 egui::UiBuilder::new()
                                     .max_rect(pill_box)
                                     .layout(Layout::left_to_right(Align::Center)),
                             );
                             pill_ui.set_clip_rect(pill_box);
-                            Frame::new()
-                                .fill(cinema_pill_fill())
-                                .stroke(Stroke::new(1.0, cinema_border()))
+                            let badge_resp = Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(radii::SM as u8))
                                 .inner_margin(Margin::symmetric(8, 2))
                                 .show(&mut pill_ui, |ui| {
-                                    ui.set_max_width((pill_max_w - 18.0).max(40.0));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let (dot_r, _) = ui.allocate_exact_size(
-                                            vec2(6.0, 6.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(
-                                            dot_r.center(),
-                                            3.0,
-                                            cinema.secondary,
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(stream_label)
-                                                    .font(FontId::new(
-                                                        11.5,
-                                                        FontFamily::Monospace,
-                                                    ))
-                                                    .strong()
-                                                    .color(cinema.secondary),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                    });
+                                    ui.set_max_width((pill_max_w - 16.0).max(40.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(stream_label)
+                                                .font(FontId::new(11.0, FontFamily::Proportional))
+                                                .color(CINEMA_INK),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
                                 });
-                            let _ = row1_ui.allocate_exact_size(vec2(pill_max_w, 22.0), Sense::hover());
+                            let _ = row1_ui.allocate_exact_size(
+                                vec2(badge_resp.response.rect.width().min(pill_max_w), 22.0),
+                                Sense::hover(),
+                            );
                         }
                     }
 
@@ -2340,7 +2816,7 @@ pub fn render_theater_overlay(
                                 .unwrap_or_else(|| "?".to_string());
                             badge_pill(
                                 &mut row1_ui,
-                                cinema.active_bg,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
                                 CINEMA_INK,
                                 &format!("A-B {a_s}->{b_s}"),
                             );
@@ -2350,7 +2826,7 @@ pub fn render_theater_overlay(
                     // Advance vertical cursor past Row 1
                     let _ = left_ui.allocate_exact_size(vec2(left_w, 24.0), Sense::hover());
 
-                    // Row 2: Audio/Subtitle meta line cleanly truncated inside left_w
+                    // Row 2: Single-line subtitle (server name appears at most ONCE)
                     let meta_line = build_meta_line(
                         state,
                         server,
@@ -2370,15 +2846,29 @@ pub fn render_theater_overlay(
                                 .layout(Layout::left_to_right(Align::Center)),
                         );
                         row2_ui.set_clip_rect(row2_rect);
-                        row2_ui.add(
-                            egui::Label::new(
-                                RichText::new(meta_line)
-                                    .size(12.0)
-                                    .color(CINEMA_MUTED),
-                            )
-                            .truncate()
-                            .selectable(false),
+                        let meta_col = Color32::from_rgba_unmultiplied(245, 245, 247, 190);
+                        let mut meta_job = egui::text::LayoutJob::simple_singleline(
+                            meta_line,
+                            FontId::proportional(11.5),
+                            meta_col,
                         );
+                        meta_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(left_w);
+                        let meta_galley = row2_ui.painter().layout_job(meta_job);
+                        let draw_y = row2_rect.center().y - meta_galley.size().y * 0.5;
+                        let mut meta_shadow = (*meta_galley.job).clone();
+                        let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+                        for sec in &mut meta_shadow.sections {
+                            sec.format.color = shadow_col;
+                        }
+                        let meta_shadow_galley = row2_ui.painter().layout_job(meta_shadow);
+                        row2_ui.painter().galley(
+                            pos2(row2_rect.min.x, draw_y + 1.0),
+                            meta_shadow_galley,
+                            shadow_col,
+                        );
+                        row2_ui
+                            .painter()
+                            .galley(pos2(row2_rect.min.x, draw_y), meta_galley, meta_col);
                     }
                 }
             });
@@ -2405,6 +2895,8 @@ pub fn render_theater_overlay(
             paint_osd_gradient(ui, bot_grad_rect, Color32::TRANSPARENT, et);
         }
 
+        let dock_opaque = on_opaque_canvas && osd_t >= 0.99;
+        let dock_tokens = cinema_popover_tokens(dock_opaque);
         let dock_area = Area::new(Id::unique("theater_bottom_osd"))
             .order(Order::Middle)
             .interactable(osd_visible)
@@ -2414,10 +2906,10 @@ pub fn render_theater_overlay(
                 let bar_w = dock_w;
                 frosted_glass_frame(
                     ui,
-                    &cinema,
+                    &dock_tokens,
                     18.0,
-                    Some(cinema_glass_tint()),
-                    on_opaque_canvas && osd_t >= 0.99,
+                    Some(dock_tokens.glass_strong_tint),
+                    dock_opaque,
                     |ui| {
                         Frame::NONE
                             .inner_margin(Margin::symmetric(16, 10))
@@ -2564,7 +3056,7 @@ pub fn render_theater_overlay(
                                     }
 
                                     // Chapter ticks
-                                    for ch in &chapters {
+                                    for ch in chapters.iter() {
                                         let frac = (ch.time / duration).clamp(0.0, 1.0) as f32;
                                         if frac <= 0.005 || frac >= 0.995 {
                                             continue;
@@ -2594,7 +3086,7 @@ pub fn render_theater_overlay(
                                 // Render floating SeekPreviewPopover above floating dock timeline
                                 render_seek_preview_popover(
                                     &ctx,
-                                    &cinema,
+                                    &dock_tokens,
                                     timeline_rect,
                                     &mut state.seek_preview,
                                     textures,
@@ -2604,11 +3096,15 @@ pub fn render_theater_overlay(
                                     settings.seek_preview_debounce_ms,
                                 );
 
-                                // 2. Main Transport & Feature Controls Row
+                                // 2. Main Transport & Feature Controls Row (unified 40px centerline, all secondary controls 32px)
                                 let compact_bot = bar_w < 1080.0;
                                 let tight_bot = bar_w < 960.0;
                                 let ultra_tight_bot = bar_w < 680.0;
-                                ui.horizontal(|ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    vec2(row_w, 40.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
                                     ui.spacing_mut().item_spacing.x = if ultra_tight_bot {
                                         4.0
                                     } else if tight_bot {
@@ -2617,14 +3113,14 @@ pub fn render_theater_overlay(
                                         8.0
                                     };
 
-                                    // 44px monochrome circular Play/Pause
+                                    // 40px monochrome circular Play/Pause
                                     let play_glyph = if state.mpv_state.pause {
                                         regular::PLAY
                                     } else {
                                         regular::PAUSE
                                     };
                                     let (pp_rect, pp_resp) =
-                                        ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
                                     let pp_hover = ease_out_cubic(ui.ctx().animate_bool_with_time(
                                         pp_resp.id.with("pp_hover"),
                                         pp_resp.hovered(),
@@ -2634,17 +3130,17 @@ pub fn render_theater_overlay(
                                         let bg = cinema
                                             .primary
                                             .lerp_to_gamma(cinema.primary_hover, pp_hover);
-                                        ui.painter().circle_filled(pp_rect.center(), 22.0, bg);
+                                        ui.painter().circle_filled(pp_rect.center(), 20.0, bg);
                                         paint_icon(
                                             ui,
                                             pp_rect.center()
                                                 + if state.mpv_state.pause {
-                                                    vec2(1.5, 0.0)
+                                                    vec2(1.2, 0.0)
                                                 } else {
                                                     vec2(0.0, 0.0)
                                                 },
                                             play_glyph,
-                                            20.0,
+                                            18.5,
                                             cinema.on_primary,
                                         );
                                     }
@@ -2660,12 +3156,12 @@ pub fn render_theater_overlay(
                                         action = TheaterAction::PlayPause;
                                     }
 
-                                    // -10s / +30s
+                                    // -10s / +30s (unified 32px)
                                     if !ultra_tight_bot {
                                         if osd_seek_step_button(
                                             ui,
                                             &cinema,
-                                            34.0,
+                                            OSD_CONTROL_HEIGHT,
                                             "-10",
                                             tr(lang, "快退 10 秒", "Rewind 10s"),
                                         )
@@ -2676,7 +3172,7 @@ pub fn render_theater_overlay(
                                         if osd_seek_step_button(
                                             ui,
                                             &cinema,
-                                            34.0,
+                                            OSD_CONTROL_HEIGHT,
                                             "+30",
                                             tr(lang, "快进 30 秒", "Forward 30s"),
                                         )
@@ -2691,7 +3187,7 @@ pub fn render_theater_overlay(
                                         && osd_icon_button(
                                             ui,
                                             &cinema,
-                                            32.0,
+                                            OSD_CONTROL_HEIGHT,
                                             regular::SKIP_BACK,
                                             false,
                                             tr(lang, "上一集", "Previous Episode"),
@@ -2710,7 +3206,7 @@ pub fn render_theater_overlay(
                                         && osd_icon_button(
                                             ui,
                                             &cinema,
-                                            32.0,
+                                            OSD_CONTROL_HEIGHT,
                                             regular::SKIP_FORWARD,
                                             false,
                                             tr(lang, "下一集", "Next Episode"),
@@ -2726,7 +3222,7 @@ pub fn render_theater_overlay(
                                         }
                                     }
 
-                                    // Volume mute + slider
+                                    // Volume mute + sleek custom Apple-style slider
                                     let vol_glyph =
                                         if state.mpv_state.mute || state.mpv_state.volume <= 0.0 {
                                             regular::SPEAKER_X
@@ -2736,7 +3232,7 @@ pub fn render_theater_overlay(
                                     if osd_icon_button(
                                         ui,
                                         &cinema,
-                                        32.0,
+                                        OSD_CONTROL_HEIGHT,
                                         vol_glyph,
                                         state.mpv_state.mute,
                                         tr(lang, "静音 (M)", "Mute (M)"),
@@ -2751,34 +3247,41 @@ pub fn render_theater_overlay(
                                         } else {
                                             state.mpv_state.volume
                                         };
-                                        if ui
-                                            .add_sized(
-                                                vec2(68.0, 20.0),
-                                                Slider::new(&mut vol, 0.0..=130.0)
-                                                    .step_by(2.0)
-                                                    .show_value(false),
-                                            )
-                                            .changed()
-                                        {
+                                        if osd_volume_slider(ui, &cinema, &mut vol) {
                                             state.mpv_state.volume = vol;
                                             state.mpv_state.mute = false;
                                             action = TheaterAction::SetVolume(vol);
                                         }
                                     }
 
-                                    // 19:24 / 42:18 Source Code Pro time
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} / {}",
-                                            format_duration_compact(effective_pos),
-                                            format_duration_compact(duration)
-                                        ))
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
-                                        .strong()
-                                        .color(CINEMA_INK),
+                                    // 19:24 / 42:18 slender tabular timecode optically centered on the 32px axis
+                                    let ts_text = format!(
+                                        "{} / {}",
+                                        format_duration_compact(effective_pos),
+                                        format_duration_compact(duration)
                                     );
+                                    let ts_font = FontId::new(12.5, FontFamily::Monospace);
+                                    let ts_galley = ui.painter().layout_no_wrap(
+                                        ts_text,
+                                        ts_font,
+                                        CINEMA_INK,
+                                    );
+                                    let ts_w = ts_galley.size().x.ceil() + 4.0;
+                                    let (ts_rect, _) = ui.allocate_exact_size(
+                                        vec2(ts_w, OSD_CONTROL_HEIGHT),
+                                        Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(ts_rect) {
+                                        let draw_pos = if ts_galley.mesh_bounds.is_positive() {
+                                            ts_rect.center()
+                                                - ts_galley.mesh_bounds.center().to_vec2()
+                                        } else {
+                                            ts_rect.center() - ts_galley.size() * 0.5
+                                        };
+                                        ui.painter().galley(draw_pos, ts_galley, CINEMA_INK);
+                                    }
 
-                                    // Right-aligned Bottom Controls
+                                    // Right-aligned Bottom Controls (all unified 32px height & 16px stadium radius)
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x =
                                             if tight_bot { 4.0 } else { 6.0 };
@@ -2792,7 +3295,7 @@ pub fn render_theater_overlay(
                                         if osd_icon_button(
                                             ui,
                                             &cinema,
-                                            34.0,
+                                            OSD_CONTROL_HEIGHT,
                                             fs_glyph,
                                             state.is_fullscreen,
                                             tr(lang, "无边框全屏 (F)", "Fullscreen (F)"),
@@ -2807,7 +3310,7 @@ pub fn render_theater_overlay(
                                             osd_icon_button(
                                                 ui,
                                                 &cinema,
-                                                34.0,
+                                                OSD_CONTROL_HEIGHT,
                                                 regular::LIST_BULLETS,
                                                 state.episodes_drawer_open,
                                                 tr(lang, "选集", "Episodes"),
@@ -2831,7 +3334,7 @@ pub fn render_theater_overlay(
                                         if osd_icon_button(
                                             ui,
                                             &cinema,
-                                            34.0,
+                                            OSD_CONTROL_HEIGHT,
                                             regular::CAMERA,
                                             false,
                                             tr(
@@ -2851,7 +3354,7 @@ pub fn render_theater_overlay(
                                                 osd_icon_button(
                                                     ui,
                                                     &cinema,
-                                                    34.0,
+                                                    OSD_CONTROL_HEIGHT,
                                                     regular::LIST_NUMBERS,
                                                     state.active_popover
                                                         == TheaterPopover::Chapters,
@@ -2928,7 +3431,7 @@ pub fn render_theater_overlay(
                                             osd_icon_button(
                                                 ui,
                                                 &cinema,
-                                                34.0,
+                                                OSD_CONTROL_HEIGHT,
                                                 regular::SLIDERS_HORIZONTAL,
                                                 state.active_popover
                                                     == TheaterPopover::VideoControls
@@ -2970,7 +3473,7 @@ pub fn render_theater_overlay(
                                             osd_icon_button(
                                                 ui,
                                                 &cinema,
-                                                34.0,
+                                                OSD_CONTROL_HEIGHT,
                                                 regular::SUBTITLES,
                                                 state.active_popover == TheaterPopover::DualSub,
                                                 tr(lang, "音轨与字幕", "Audio & Subtitles"),
@@ -3009,12 +3512,12 @@ pub fn render_theater_overlay(
                                             };
                                         }
 
-                                        // Speed pill (1.0x Source Code Pro)
+                                        // Speed stadium pill (matching 32px height & 16px pill radius)
                                         let sp_lbl = format!("{:.1}x", state.mpv_state.speed);
                                         let sp_active =
                                             state.active_popover == TheaterPopover::Speed;
                                         let (sp_rect, sp_btn) = ui.allocate_exact_size(
-                                            vec2(48.0, 32.0),
+                                            vec2(48.0, OSD_CONTROL_HEIGHT),
                                             Sense::click(),
                                         );
                                         let sp_hover = ease_out_cubic(
@@ -3026,30 +3529,22 @@ pub fn render_theater_overlay(
                                         );
                                         if ui.is_rect_visible(sp_rect) {
                                             let bg = if sp_active {
-                                                cinema_dock_btn_hover()
+                                                cinema_dock_btn_active()
                                             } else {
-                                                cinema_dock_btn_fill()
+                                                cinema_pill_fill()
                                                     .lerp_to_gamma(cinema_dock_btn_hover(), sp_hover)
                                             };
-                                            let border = if sp_active {
-                                                cinema.primary
-                                            } else {
-                                                cinema_border()
-                                                    .lerp_to_gamma(cinema_border_strong(), sp_hover)
-                                            };
-                                            ui.painter().rect(
+                                            ui.painter().rect_filled(
                                                 sp_rect,
-                                                CornerRadius::same(radii::DEFAULT as u8),
+                                                CornerRadius::same(16),
                                                 bg,
-                                                Stroke::new(1.0, border),
-                                                StrokeKind::Inside,
                                             );
-                                            ui.painter().text(
+                                            paint_centered_text(
+                                                ui,
                                                 sp_rect.center(),
-                                                Align2::CENTER_CENTER,
                                                 &sp_lbl,
-                                                FontId::new(12.0, FontFamily::Monospace),
-                                                CINEMA_INK,
+                                                FontId::proportional(12.0),
+                                                if sp_active { Color32::WHITE } else { CINEMA_INK },
                                             );
                                         }
                                         let sp_btn = sp_btn
@@ -3075,7 +3570,8 @@ pub fn render_theater_overlay(
                                             };
                                         }
                                     });
-                                });
+                                },
+                                );
                             });
                     },
                 );
@@ -3087,11 +3583,26 @@ pub fn render_theater_overlay(
         }
     }
 
-    ctx.data_mut(|d| {
-        d.insert_temp(ext_menu_id, ext_menu_open);
-    });
-
     // 9. Active Popovers & Drawers (ALL clamped to popover_available_rect so they NEVER overlap the 320px drawer!)
+    let pop_theme = cinema_popover_tokens(on_opaque_canvas);
+
+    if state.active_popover == TheaterPopover::MoreMenu {
+        let anchor = ctx
+            .data(|d| d.get_temp::<Pos2>(Id::unique("theater_anchor_more_menu")))
+            .unwrap_or(pos2(popover_available_rect.max.x - 16.0, viewport.min.y + 52.0));
+        let more_act = render_more_menu_popover(
+            &ctx,
+            lang,
+            state,
+            anchor,
+            popover_available_rect,
+            more_pop_t,
+        );
+        if !matches!(more_act, TheaterAction::None) {
+            action = more_act;
+        }
+    }
+
     if state.active_popover == TheaterPopover::RouteSwitch {
         if let Some(srv) = server {
             state.route_switch.open = true;
@@ -3106,7 +3617,7 @@ pub fn render_theater_overlay(
             );
             match render_route_switch_popover(
                 &ctx,
-                tokens,
+                &pop_theme,
                 lang,
                 &mut state.route_switch,
                 srv,
@@ -3139,7 +3650,7 @@ pub fn render_theater_overlay(
             ));
         match render_video_controls_popover_in_rect(
             &ctx,
-            tokens,
+            &pop_theme,
             lang,
             settings,
             &mut state.video_controls,
@@ -3329,7 +3840,7 @@ pub fn render_theater_overlay(
     if state.danmaku.drawer_open {
         let dm_act = render_danmaku_drawer_in_rect(
             &ctx,
-            tokens,
+            &pop_theme,
             lang,
             settings,
             &mut state.danmaku,
@@ -3342,9 +3853,10 @@ pub fn render_theater_overlay(
 
     // 11. Docked Right Episode Drawer (fixed 320px frosted glass, smoothly slid by drawer_t)
     if drawer_t > 0.01 {
+        let ep_tokens = cinema_popover_tokens(on_opaque_canvas && drawer_t >= 0.99);
         let ep_act = render_episodes_drawer(
             &ctx,
-            tokens,
+            &ep_tokens,
             lang,
             settings,
             server,
@@ -3390,6 +3902,311 @@ fn popover_just_opened(ctx: &egui::Context, key: &str, open: bool) -> bool {
     let cur = ctx.cumulative_pass_nr();
     let opened = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || cur));
     cur <= opened.saturating_add(1)
+}
+
+fn render_more_menu_row(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    icon_glyph: Option<&str>,
+    label: &str,
+    shortcut: Option<&str>,
+    active: bool,
+) -> bool {
+    let w = ui.available_width().max(120.0);
+    let h = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let hovered = resp.hovered();
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        resp.id.with("more_row_hover"),
+        hovered,
+        0.12,
+    ));
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if active {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+        } else if hover_t > 0.01 {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 * hover_t).round() as u8)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(radii::DEFAULT as u8), bg);
+        }
+
+        if let Some(glyph) = icon_glyph {
+            let ic_col = if active || hovered {
+                Color32::WHITE
+            } else {
+                tokens.text
+            };
+            paint_icon(ui, pos2(rect.min.x + 16.0, rect.center().y), glyph, 16.0, ic_col);
+        }
+
+        let mut right_used = 10.0_f32;
+        if let Some(sc) = shortcut {
+            let sc_galley = p.layout_no_wrap(
+                sc.to_string(),
+                FontId::new(10.5, FontFamily::Monospace),
+                tokens.muted,
+            );
+            let sc_w = sc_galley.size().x;
+            p.galley(
+                pos2(rect.max.x - 10.0 - sc_w, rect.center().y - sc_galley.size().y * 0.5),
+                sc_galley,
+                tokens.muted,
+            );
+            right_used += sc_w + 8.0;
+        }
+        if active {
+            p.circle_filled(
+                pos2(rect.max.x - right_used - 2.0, rect.center().y),
+                3.0,
+                Color32::WHITE,
+            );
+            right_used += 10.0;
+        }
+
+        let text_x = if icon_glyph.is_some() {
+            rect.min.x + 34.0
+        } else {
+            rect.min.x + 34.0
+        };
+        let max_w = (rect.max.x - text_x - right_used).max(40.0);
+        let fg = if active || hovered {
+            Color32::WHITE
+        } else {
+            tokens.text
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_string(),
+            FontId::proportional(12.5),
+            fg,
+        );
+        job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(max_w);
+        let galley = p.layout_job(job);
+        p.galley(
+            pos2(text_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn render_more_menu_popover(
+    ctx: &egui::Context,
+    lang: UiLang,
+    state: &mut TheaterPlayerState,
+    anchor: Pos2,
+    available_rect: Rect,
+    fade_t: f32,
+) -> TheaterAction {
+    let just_opened = popover_just_opened(ctx, "theater_more_menu_open_frame", true);
+    let bounds = available_rect.intersect(ctx.content_rect());
+    let bounds = if bounds.is_positive() {
+        bounds
+    } else {
+        available_rect
+    };
+    let pop_w = 252.0_f32.min((bounds.width() - 16.0).max(200.0));
+    let est_h = 344.0_f32.min((bounds.height() - 16.0).max(220.0));
+    let min_x = bounds.min.x + 8.0;
+    let max_x = (bounds.max.x - pop_w - 8.0).max(min_x);
+    let min_y = bounds.min.y + 8.0;
+    let max_y = (bounds.max.y - est_h - 8.0).max(min_y);
+    let pos = pos2((anchor.x - pop_w).clamp(min_x, max_x), anchor.y.clamp(min_y, max_y));
+
+    let on_opaque_canvas = ctx.viewport_id() == egui::ViewportId::ROOT && fade_t >= 0.99;
+    let pop_tokens = cinema_popover_tokens(on_opaque_canvas);
+    let tokens = &pop_tokens;
+    let mut action = TheaterAction::None;
+    let mut close_now = false;
+
+    let area = Area::new(Id::unique("theater_more_menu_popover"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_opacity(fade_t);
+            frosted_glass_frame(
+                ui,
+                tokens,
+                radii::LG,
+                Some(tokens.glass_strong_tint),
+                on_opaque_canvas,
+                |ui| {
+                    Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_width((pop_w - 20.0).max(176.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::FILM_STRIP),
+                            tr(lang, "打开本地 / 原盘", "Open Local / Disc"),
+                            None,
+                            false,
+                        ) {
+                            action = TheaterAction::OpenLocalMedia;
+                            close_now = true;
+                        }
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::GLOBE),
+                            tr(lang, "切换片源", "Switch Sources"),
+                            None,
+                            false,
+                        ) {
+                            action = TheaterAction::OpenOtherSources;
+                            close_now = true;
+                        }
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::ACTIVITY),
+                            tr(lang, "实时硬解遥测", "Live Telemetry"),
+                            Some("Tab"),
+                            state.show_stats,
+                        ) {
+                            state.show_stats = !state.show_stats;
+                            close_now = true;
+                        }
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::PUSH_PIN),
+                            tr(lang, "窗口置顶", "Always on Top"),
+                            None,
+                            state.always_on_top,
+                        ) {
+                            action = TheaterAction::ToggleAlwaysOnTop;
+                            close_now = true;
+                        }
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::PICTURE_IN_PICTURE),
+                            tr(lang, "迷你画中画", "Mini PiP"),
+                            Some("440×248"),
+                            state.is_pip,
+                        ) {
+                            action = TheaterAction::TogglePip;
+                            close_now = true;
+                        }
+
+                        let (popout_icon, popout_lbl) = if state.mpv_state.embedded {
+                            (
+                                regular::ARROW_SQUARE_OUT,
+                                tr(lang, "独立窗口播放", "Pop Out"),
+                            )
+                        } else {
+                            (
+                                regular::ARROW_SQUARE_IN,
+                                tr(lang, "切回窗口内嵌", "Embed"),
+                            )
+                        };
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(popout_icon),
+                            popout_lbl,
+                            None,
+                            !state.mpv_state.embedded,
+                        ) {
+                            action = TheaterAction::TogglePopout;
+                            close_now = true;
+                        }
+
+                        ui.add_space(3.0);
+                        hairline_separator(ui, tokens);
+                        ui.add_space(3.0);
+
+                        let hdr_w = ui.available_width().max(120.0);
+                        let (hdr_rect, _) =
+                            ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::hover());
+                        if ui.is_rect_visible(hdr_rect) {
+                            paint_icon(
+                                ui,
+                                pos2(hdr_rect.min.x + 16.0, hdr_rect.center().y),
+                                regular::MONITOR_PLAY,
+                                14.0,
+                                tokens.muted,
+                            );
+                            let hdr_galley = ui.painter().layout_no_wrap(
+                                tr(lang, "外部播放器", "External Player").to_string(),
+                                FontId::proportional(11.5),
+                                tokens.muted,
+                            );
+                            ui.painter().galley(
+                                pos2(
+                                    hdr_rect.min.x + 34.0,
+                                    hdr_rect.center().y - hdr_galley.size().y * 0.5,
+                                ),
+                                hdr_galley,
+                                tokens.muted,
+                            );
+                        }
+
+                        if render_more_menu_row(ui, tokens, None, "PotPlayer", None, false) {
+                            action = TheaterAction::LaunchExternal("potplayer".into());
+                            close_now = true;
+                        }
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            None,
+                            tr(lang, "系统 MPV", "External MPV"),
+                            None,
+                            false,
+                        ) {
+                            action = TheaterAction::LaunchExternal("mpv".into());
+                            close_now = true;
+                        }
+                        if render_more_menu_row(ui, tokens, None, "VLC", None, false) {
+                            action = TheaterAction::LaunchExternal("vlc".into());
+                            close_now = true;
+                        }
+
+                        ui.add_space(3.0);
+                        hairline_separator(ui, tokens);
+                        ui.add_space(3.0);
+
+                        if render_more_menu_row(
+                            ui,
+                            tokens,
+                            Some(regular::CAMERA),
+                            tr(lang, "无损截图", "Lossless Screenshot"),
+                            Some("Ctrl+S"),
+                            false,
+                        ) {
+                            action = TheaterAction::Screenshot;
+                            close_now = true;
+                        }
+                    });
+                },
+            );
+        });
+
+    if !close_now
+        && (ctx.input(|i| i.key_pressed(Key::Escape))
+            || (!just_opened && area.response.clicked_elsewhere()))
+    {
+        close_now = true;
+    }
+
+    if close_now {
+        state.active_popover = TheaterPopover::None;
+        popover_just_opened(ctx, "theater_more_menu_open_frame", false);
+    }
+
+    action
 }
 
 /// Returns `Some(Some(time))` on jump, `Some(None)` on close, `None` when still open.
@@ -5306,6 +6123,7 @@ mod tests {
         let max_allowed_x = screen_rect.right() - EPISODE_DRAWER_POPOVER_GAP;
 
         let cases: &[(TheaterPopover, bool, &str)] = &[
+            (TheaterPopover::MoreMenu, false, "theater_more_menu_popover"),
             (TheaterPopover::DualSub, false, "theater_dual_sub_popover"),
             (TheaterPopover::VideoControls, false, "video_controls_popover_area"),
             (TheaterPopover::Chapters, false, "theater_chapters_popover"),
@@ -5576,11 +6394,11 @@ mod tests {
             text: "hi".into(),
         }];
 
-        for width in [960.0_f32, 1280.0_f32] {
+        for width in [960.0_f32, 1280.0_f32, 1440.0_f32, 1920.0_f32] {
             let mut shapes = Vec::new();
             for step in 0..2 {
                 let raw = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 620.0))),
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0))),
                     time: Some(step as f64 * 0.05),
                     ..Default::default()
                 };
@@ -5608,9 +6426,7 @@ mod tests {
 
             let right_min_x = top_texts
                 .iter()
-                .filter(|(_, t)| {
-                    t.contains("1411ms") || t.contains("弹幕") || t.contains("剧集列表")
-                })
+                .filter(|(r, t)| t.contains("1411ms") || r.min.x > width * 0.60)
                 .map(|(r, _)| r.min.x)
                 .fold(f32::INFINITY, f32::min);
             assert!(
@@ -5634,6 +6450,61 @@ mod tests {
                     "left top OSD text '{txt}' ({rect:?}) overlapped right controls (min_x={right_min_x}) at width {width}"
                 );
             }
+
+            // Server name must appear at most once in the top bar (ignoring shadow duplicate at identical x)
+            let server_fg_count = collect_text_shapes(&shapes)
+                .into_iter()
+                .filter(|(r, t, c)| {
+                    r.max.y <= 70.0 && t.contains("Anime 动漫服") && c.a() >= 180
+                })
+                .count();
+            assert_eq!(
+                server_fg_count, 1,
+                "server name must appear exactly ONCE in top bar at width {width}, got {server_fg_count}"
+            );
+
+            // At 1280px, 1440px, and 1920px, title & concise quality badge must NOT truncate prematurely
+            if width >= 1280.0 {
+                assert!(
+                    top_texts.iter().any(|(_, t)| t == &state.title),
+                    "title truncated prematurely at width {width}: {top_texts:?}"
+                );
+                assert!(
+                    top_texts.iter().any(|(_, t)| t == "4K DV · 直接播放"),
+                    "quality badge truncated or missing at width {width}"
+                );
+            }
+
+            // Zero 1px opaque/white borders on top bar buttons or badges
+            fn collect_top_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Stroke)> {
+                fn walk(shape: &Shape, out: &mut Vec<(Rect, Stroke)>) {
+                    match shape {
+                        Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                        Shape::Rect(rs) if rs.rect.max.y <= 72.0 && rs.stroke != Stroke::NONE => {
+                            out.push((rs.rect, rs.stroke));
+                        }
+                        Shape::Circle(cs)
+                            if cs.center.y <= 72.0 && cs.stroke != Stroke::NONE =>
+                        {
+                            out.push((
+                                Rect::from_center_size(cs.center, vec2(cs.radius * 2.0, cs.radius * 2.0)),
+                                cs.stroke,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut out = Vec::new();
+                for cs in shapes {
+                    walk(&cs.shape, &mut out);
+                }
+                out
+            }
+            let top_strokes = collect_top_strokes(&shapes);
+            assert!(
+                top_strokes.is_empty(),
+                "top bar must have zero 1px borders at width {width}, found: {top_strokes:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5810,7 +6681,12 @@ mod tests {
             let texts = collect_text_bounds(&shapes);
             let dock_row_texts: Vec<(Rect, String)> = texts
                 .into_iter()
-                .filter(|(r, _)| r.min.y >= dock_rect.min.y + 30.0 && r.max.y <= dock_rect.max.y)
+                .filter(|(r, _)| {
+                    r.min.x >= dock_rect.min.x
+                        && r.max.x <= dock_rect.max.x
+                        && r.min.y >= dock_rect.min.y + 30.0
+                        && r.max.y <= dock_rect.max.y
+                })
                 .collect();
 
             let ts_rect = dock_row_texts
@@ -5859,6 +6735,19 @@ mod tests {
                         "dock texts '{ta}' ({ra:?}) and '{tb}' ({rb:?}) overlapped at {w}x{h}"
                     );
                 }
+            }
+
+            // Verify every icon and label in the bottom dock control row shares the same optical vertical axis
+            let row_center_y = speed_btn_rect.center().y;
+            for (rect, txt) in &dock_row_texts {
+                let dy = (rect.center().y - row_center_y).abs();
+                assert!(
+                    dy <= 2.0,
+                    "dock item '{txt}' vertical optical center {:.1} drifted {:.1}px from row center {:.1} at {w}x{h}",
+                    rect.center().y,
+                    dy,
+                    row_center_y
+                );
             }
         }
 
@@ -5982,6 +6871,560 @@ mod tests {
                 "disabled track row must use readable #94949E in {mode:?}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn more_menu_popover_lists_all_tools_toggles_telemetry_and_dismisses_on_esc() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("tp_moremenu_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus = CoreEventBus::noop();
+        let thumbnails = Arc::new(ThumbnailManager::with_config_dir(dir.clone()));
+        let mut textures = TextureCache::default();
+        let server = sample_server();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut settings = PlayerSettings::default();
+        let mut state = sample_theater_state();
+        state.active_popover = TheaterPopover::MoreMenu;
+
+        let mut run_step = |time: f64,
+                            events: Vec<egui::Event>,
+                            st: &mut TheaterPlayerState| {
+            let mut act = TheaterAction::None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                act = render_theater_overlay(
+                    ui,
+                    &tokens,
+                    UiLang::Zh,
+                    &mut settings,
+                    Some(&server),
+                    st,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &thumbnails,
+                );
+            });
+            out.textures_delta.clear();
+            (act, out.shapes)
+        };
+
+        let (_, _) = run_step(0.0, vec![], &mut state);
+        let (_, shapes) = run_step(0.18, vec![], &mut state);
+        assert!(
+            shapes.iter().any(|cs| has_callback(&cs.shape)),
+            "MoreMenu on ViewportId::ROOT must emit Liquid Glass PaintCallback"
+        );
+
+        let texts = collect_text_bounds(&shapes);
+        for expected in [
+            "打开本地 / 原盘",
+            "切换片源",
+            "实时硬解遥测",
+            "Tab",
+            "窗口置顶",
+            "迷你画中画",
+            "440×248",
+            "独立窗口播放",
+            "外部播放器",
+            "PotPlayer",
+            "系统 MPV",
+            "VLC",
+            "无损截图",
+            "Ctrl+S",
+        ] {
+            assert!(
+                texts.iter().any(|(_, t)| t == expected),
+                "MoreMenu missing expected item '{expected}'"
+            );
+        }
+
+        // Click "实时硬解遥测" to toggle state.show_stats
+        let telemetry_pos = texts
+            .iter()
+            .find(|(_, t)| t == "实时硬解遥测")
+            .map(|(r, _)| r.center())
+            .expect("telemetry item");
+        assert!(!state.show_stats);
+        for (dt, pressed) in [(0.22, true), (0.26, false)] {
+            let _ = run_step(
+                dt,
+                vec![
+                    egui::Event::PointerMoved(telemetry_pos),
+                    egui::Event::PointerButton {
+                        pos: telemetry_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut state,
+            );
+        }
+        assert!(state.show_stats, "clicking Live Telemetry must toggle show_stats");
+        assert_eq!(state.active_popover, TheaterPopover::None);
+
+        // Re-open MoreMenu and click External MPV
+        state.active_popover = TheaterPopover::MoreMenu;
+        let (_, _) = run_step(0.30, vec![], &mut state);
+        let (_, shapes2) = run_step(0.50, vec![], &mut state);
+        let mpv_pos = collect_text_bounds(&shapes2)
+            .into_iter()
+            .find(|(_, t)| t == "系统 MPV")
+            .map(|(r, _)| r.center())
+            .expect("External MPV item");
+        let mut launched = None;
+        for (dt, pressed) in [(0.54, true), (0.58, false)] {
+            let (act, _) = run_step(
+                dt,
+                vec![
+                    egui::Event::PointerMoved(mpv_pos),
+                    egui::Event::PointerButton {
+                        pos: mpv_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut state,
+            );
+            if let TheaterAction::LaunchExternal(p) = act {
+                launched = Some(p);
+            }
+        }
+        assert_eq!(launched.as_deref(), Some("mpv"));
+        assert_eq!(state.active_popover, TheaterPopover::None);
+
+        // Re-open MoreMenu and press Esc to dismiss
+        state.active_popover = TheaterPopover::MoreMenu;
+        let mut out_esc = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(0.62),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_| {
+                let act = handle_theater_hotkeys(&ctx, &mut state);
+                assert!(act.is_none());
+            },
+        );
+        out_esc.textures_delta.clear();
+        assert_eq!(state.active_popover, TheaterPopover::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_formatters_produce_clean_bilingual_output_without_debug_strings() {
+        let m = MpvStateSnapshot {
+            video_width: 1920,
+            video_height: 1080,
+            video_fps: 29.97,
+            video_codec: "H.265 / HEVC (High Efficiency Video Coding)".into(),
+            hwdec_current: "d3d11va".into(),
+            video_primaries: "bt.709".into(),
+            video_gamma: "bt.1886".into(),
+            audio_codec: "ac3".into(),
+            audio_channels: "5.1(side)".into(),
+            audio_bitrate: 640_000.0,
+            cache_duration: 60.0,
+            frame_drop_count: 0,
+            decoder_frame_drop_count: 0,
+            sub_delay: 0.0,
+            secondary_sub_delay: 0.0,
+            audio_delay: 0.0,
+            ..Default::default()
+        };
+        let settings = PlayerSettings::default();
+
+        assert_eq!(
+            format_telemetry_video_line(&m),
+            "1920×1080 · HEVC · 29.97 fps"
+        );
+        assert_eq!(
+            format_telemetry_hwdec_line(&m, UiLang::Zh),
+            "D3D11VA · BT.709 / BT.1886"
+        );
+        assert_eq!(
+            format_telemetry_audio_line(&m),
+            "AC3 5.1 · 640 kbps"
+        );
+        assert_eq!(
+            format_telemetry_network_line(&m, "314 KB/s", "21 MB", UiLang::Zh),
+            "314 KB/s · 60.0s (21 MB) · 0 丢帧"
+        );
+        assert_eq!(
+            format_telemetry_network_line(&m, "314 KB/s", "21 MB", UiLang::En),
+            "314 KB/s · 60.0s (21 MB) · 0 drops"
+        );
+        assert_eq!(
+            format_telemetry_dualsub_line(Some(1), None, "strip", UiLang::Zh),
+            "主 #1 · 次 关"
+        );
+        assert_eq!(
+            format_telemetry_dualsub_line(Some(1), Some(2), "strip", UiLang::Zh),
+            "主 #1 · 次 #2 (防重叠)"
+        );
+        assert_eq!(
+            format_telemetry_dualsub_line(Some(1), None, "strip", UiLang::En),
+            "Primary #1 · Secondary Off"
+        );
+        assert_eq!(
+            format_telemetry_dualsub_line(Some(1), Some(2), "strip", UiLang::En),
+            "Primary #1 · Secondary #2 (Clean)"
+        );
+        assert_eq!(
+            format_telemetry_sync_line(&m, UiLang::Zh),
+            "主 0.0s · 次 0.0s · 音 0.0s"
+        );
+        assert_eq!(
+            format_telemetry_sync_line(&m, UiLang::En),
+            "Pri 0.0s · Sec 0.0s · Aud 0.0s"
+        );
+        assert_eq!(
+            format_telemetry_quality_line(&settings, UiLang::Zh),
+            "原始画质 · BT.2446a · 100%"
+        );
+        assert_eq!(
+            format_telemetry_quality_line(&settings, UiLang::En),
+            "Original · BT.2446a · 100%"
+        );
+
+        let mut a4k = settings.clone();
+        a4k.anime4k_preset = "mode_a".into();
+        assert_eq!(
+            format_telemetry_quality_line(&a4k, UiLang::Zh),
+            "Anime4K A · BT.2446a · 100%"
+        );
+
+        // Verify zero Rust debug noise across all formatted strings
+        for s in [
+            format_telemetry_video_line(&m),
+            format_telemetry_hwdec_line(&m, UiLang::Zh),
+            format_telemetry_audio_line(&m),
+            format_telemetry_network_line(&m, "314 KB/s", "21 MB", UiLang::Zh),
+            format_telemetry_dualsub_line(Some(1), Some(2), "strip", UiLang::Zh),
+            format_telemetry_dualsub_line(Some(1), Some(2), "strip", UiLang::En),
+            format_telemetry_sync_line(&m, UiLang::Zh),
+            format_telemetry_quality_line(&settings, UiLang::Zh),
+        ] {
+            for forbidden in ["Some(", "None", "(strip)", "(side)", "Zoom", "High Efficiency"] {
+                assert!(
+                    !s.contains(forbidden),
+                    "telemetry string '{s}' must not contain '{forbidden}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_hud_is_borderless_and_infuse_card_uses_liquid_glass_on_root_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("tp_hudglass_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus = CoreEventBus::noop();
+        let thumbnails = Arc::new(ThumbnailManager::with_config_dir(dir.clone()));
+        let mut textures = TextureCache::default();
+        let server = sample_server();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut settings = PlayerSettings::default();
+        let mut state = sample_theater_state();
+        state.show_stats = true;
+
+        let mut root_shapes = Vec::new();
+        for step in 0..=4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = render_theater_overlay(
+                    ui,
+                    &tokens,
+                    UiLang::Zh,
+                    &mut settings,
+                    Some(&server),
+                    &mut state,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &thumbnails,
+                );
+            });
+            out.textures_delta.clear();
+            root_shapes = out.shapes;
+        }
+
+        let hud_rect = ctx
+            .memory(|m| m.area_rect(Id::unique("theater_permanent_telemetry_hud")))
+            .expect("telemetry HUD area rect");
+        // Verify no opaque/bordered Frame rect around the floating telemetry HUD
+        fn collect_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32, Stroke)> {
+            fn walk(shape: &Shape, out: &mut Vec<(Rect, Color32, Stroke)>) {
+                match shape {
+                    Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    Shape::Rect(rs) => out.push((rs.rect, rs.fill, rs.stroke)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+        let rects = collect_rects(&root_shapes);
+        assert!(
+            !rects.iter().any(|(r, fill, stroke)| {
+                hud_rect.intersects(*r)
+                    && r.height() <= 32.0
+                    && r.width() >= 120.0
+                    && (fill.a() > 0 || stroke != &Stroke::NONE)
+            }),
+            "telemetry HUD row must be borderless with zero Frame/pill background"
+        );
+
+        let stats_rect = ctx
+            .memory(|m| m.area_rect(Id::unique("theater_nerd_stats_panel")))
+            .expect("stats panel rect");
+        assert!(
+            (stats_rect.width() - 368.0).abs() <= 2.0,
+            "Infuse telemetry card width must be 368px, got {}",
+            stats_rect.width()
+        );
+        assert!(
+            root_shapes.iter().any(|cs| has_callback(&cs.shape)),
+            "ViewportId::ROOT must emit Liquid Glass PaintCallback for telemetry card & bottom dock"
+        );
+
+        // Verify zero egui_phosphor Private Use Area glyphs in FontFamily::Monospace shapes
+        fn check_no_phosphor_in_mono(shape: &Shape) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(check_no_phosphor_in_mono),
+                Shape::Text(ts) => {
+                    let is_mono = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.font_id.family == FontFamily::Monospace);
+                    if is_mono {
+                        for ch in ts.galley.text().chars() {
+                            assert!(
+                                !(('\u{E000}'..='\u{F8FF}').contains(&ch)),
+                                "Phosphor icon glyph U+{:04X} found inside Monospace text '{}'",
+                                ch as u32,
+                                ts.galley.text()
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &root_shapes {
+            check_no_phosphor_in_mono(&cs.shape);
+        }
+
+        // Secondary viewport must skip GL PaintCallback
+        let secondary_vp = egui::ViewportId::from_hash_of("theater_overlay_hud_test");
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            secondary_vp,
+            egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT),
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut sec_shapes = Vec::new();
+        for step in 0..=4 {
+            let raw_sec = egui::RawInput {
+                viewport_id: secondary_vp,
+                viewports: viewports.clone(),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut out_sec = ctx.run_ui(raw_sec, |ui| {
+                let _ = render_theater_overlay(
+                    ui,
+                    &tokens,
+                    UiLang::En,
+                    &mut settings,
+                    Some(&server),
+                    &mut state,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &thumbnails,
+                );
+            });
+            out_sec.textures_delta.clear();
+            sec_shapes = out_sec.shapes;
+        }
+        assert!(
+            !sec_shapes.iter().any(|cs| has_callback(&cs.shape)),
+            "secondary viewport must fall back to vector shapes without GL PaintCallback"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_top_osd_and_video_stage_emits_start_window_drag_when_windowed() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let dir = std::env::temp_dir().join(format!(
+            "kino_drag_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let mut settings = PlayerSettings::default();
+        let server = sample_server();
+        let mut textures = TextureCache::new(4 * 1024 * 1024, 4);
+        let (bus, _rx) = CoreEventBus::new();
+        let thumbnails = Arc::new(ThumbnailManager::with_config_dir(dir.clone()));
+
+        // Helper to simulate pointer press + drag across two frames at `start -> end`
+        let mut run_drag_scenario = |state: &mut TheaterPlayerState, start: Pos2, end: Pos2| -> TheaterAction {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            // Warm-up frames so widget rects & osd_t settle
+            for step in 0..=4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.06),
+                    events: vec![egui::Event::PointerMoved(start)],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let _ = render_theater_overlay(
+                        ui,
+                        &tokens,
+                        UiLang::Zh,
+                        &mut settings,
+                        Some(&server),
+                        state,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &thumbnails,
+                    );
+                });
+                out.textures_delta.clear();
+            }
+            // Press primary button at start
+            let raw_down = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.40),
+                events: vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out_down = ctx.run_ui(raw_down, |ui| {
+                let _ = render_theater_overlay(
+                    ui,
+                    &tokens,
+                    UiLang::Zh,
+                    &mut settings,
+                    Some(&server),
+                    state,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &thumbnails,
+                );
+            });
+            out_down.textures_delta.clear();
+
+            // Move past click threshold while button held
+            let raw_move = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.45),
+                events: vec![egui::Event::PointerMoved(end)],
+                ..Default::default()
+            };
+            let mut observed = TheaterAction::None;
+            let mut out_move = ctx.run_ui(raw_move, |ui| {
+                observed = render_theater_overlay(
+                    ui,
+                    &tokens,
+                    UiLang::Zh,
+                    &mut settings,
+                    Some(&server),
+                    state,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &thumbnails,
+                );
+            });
+            out_move.textures_delta.clear();
+            observed
+        };
+
+        // 1. Drag on empty area of Top OSD bar starts window drag
+        let mut st_top = sample_theater_state();
+        st_top.is_fullscreen = false;
+        let act_top = run_drag_scenario(&mut st_top, pos2(640.0, 28.0), pos2(665.0, 34.0));
+        assert!(
+            matches!(act_top, TheaterAction::StartWindowDrag),
+            "expected StartWindowDrag when dragging top OSD bar, got {act_top:?}"
+        );
+
+        // 2. Drag on video stage center starts window drag
+        let mut st_stage = sample_theater_state();
+        st_stage.is_fullscreen = false;
+        let act_stage = run_drag_scenario(&mut st_stage, pos2(640.0, 360.0), pos2(670.0, 380.0));
+        assert!(
+            matches!(act_stage, TheaterAction::StartWindowDrag),
+            "expected StartWindowDrag when dragging video stage, got {act_stage:?}"
+        );
+
+        // 3. Drag in fullscreen does NOT emit StartWindowDrag
+        let mut st_fs = sample_theater_state();
+        st_fs.is_fullscreen = true;
+        let act_fs = run_drag_scenario(&mut st_fs, pos2(640.0, 360.0), pos2(670.0, 380.0));
+        assert!(
+            !matches!(act_fs, TheaterAction::StartWindowDrag),
+            "fullscreen mode must never emit StartWindowDrag, got {act_fs:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

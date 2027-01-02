@@ -1094,13 +1094,13 @@ pub async fn get_home_bundle(profile: &ServerProfile) -> Result<Value, String> {
     let uid = &profile.user_id;
     let views_path = format!("/Users/{uid}/Views");
     let resume_path = format!(
-        "/Users/{uid}/Items/Resume?Limit=18&Recursive=true&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&MediaTypes=Video"
+        "/Users/{uid}/Items/Resume?Limit=18&Recursive=true&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo&MediaTypes=Video"
     );
     let next_up_path = format!(
-        "/Shows/NextUp?UserId={uid}&Limit=18&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb"
+        "/Shows/NextUp?UserId={uid}&Limit=18&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
     );
     let latest_all_path = format!(
-        "/Users/{uid}/Items/Latest?Limit=20&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&IncludeItemTypes=Movie,Series"
+        "/Users/{uid}/Items/Latest?Limit=20&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo&IncludeItemTypes=Movie,Series"
     );
 
     let (views_res, resume_res, next_up_res, latest_all_res) = tokio::join!(
@@ -1143,7 +1143,7 @@ pub async fn get_home_bundle(profile: &ServerProfile) -> Result<Value, String> {
         let uid_clone = uid.clone();
         lib_handles.push(tokio::spawn(async move {
             let p = format!(
-                "/Users/{uid_clone}/Items/Latest?ParentId={lib_id}&Limit=16&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb"
+                "/Users/{uid_clone}/Items/Latest?ParentId={lib_id}&Limit=16&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
             );
             let items = emby_request_json(&p_clone, reqwest::Method::GET, &p, None)
                 .await
@@ -1206,12 +1206,12 @@ pub async fn get_items(profile: &ServerProfile, q: &LibraryQuery) -> Result<Valu
         ),
         (
             "Fields".to_string(),
-            "PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,PremiereDate,ProviderIds,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,OriginalTitle,Path".to_string(),
+            "PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,PremiereDate,ProviderIds,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,OriginalTitle,Path,ParentLogoItemId,ParentLogoImageTag".to_string(),
         ),
         ("ImageTypeLimit".to_string(), "1".to_string()),
         (
             "EnableImageTypes".to_string(),
-            "Primary,Backdrop,Thumb".to_string(),
+            "Primary,Backdrop,Thumb,Logo".to_string(),
         ),
         (
             "StartIndex".to_string(),
@@ -1529,13 +1529,13 @@ pub async fn federated_home(servers: &[ServerProfile]) -> FederatedHomeBundle {
         set.spawn(async move {
             let uid = &srv.user_id;
             let resume_path = format!(
-                "/Users/{uid}/Items/Resume?Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&MediaTypes=Video"
+                "/Users/{uid}/Items/Resume?Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,MediaSources,MediaStreams,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo&MediaTypes=Video"
             );
             let next_up_path = format!(
-                "/Shows/NextUp?UserId={uid}&Limit=12&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb"
+                "/Shows/NextUp?UserId={uid}&Limit=12&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,CommunityRating,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
             );
             let latest_path = format!(
-                "/Users/{uid}/Items/Latest?Limit=12&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&IncludeItemTypes=Movie,Series"
+                "/Users/{uid}/Items/Latest?Limit=12&Fields=PrimaryImageAspectRatio,Overview,ProductionYear,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,ParentLogoItemId,ParentLogoImageTag&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb,Logo&IncludeItemTypes=Movie,Series"
             );
             let (r_res, n_res, l_res) = tokio::join!(
                 emby_request_json(&srv, reqwest::Method::GET, &resume_path, None),
@@ -1729,7 +1729,7 @@ pub async fn federated_favorites(
 pub async fn get_item_detail(profile: &ServerProfile, item_id: &str) -> Result<Value, String> {
     let uid = &profile.user_id;
     let detail_path = format!(
-        "/Users/{uid}/Items/{item_id}?Fields=Overview,Genres,Studios,People,MediaSources,MediaStreams,Chapters,Taglines,CommunityRating,CriticRating,OfficialRating,ProductionYear,PremiereDate,ProviderIds,RunTimeTicks,UserData,ExternalUrls,OriginalTitle,Path"
+        "/Users/{uid}/Items/{item_id}?Fields=Overview,Genres,Studios,People,MediaSources,MediaStreams,Chapters,Taglines,CommunityRating,CriticRating,OfficialRating,ProductionYear,PremiereDate,ProviderIds,RunTimeTicks,UserData,ExternalUrls,OriginalTitle,Path,ParentLogoItemId,ParentLogoImageTag"
     );
     let similar_path = format!(
         "/Items/{item_id}/Similar?UserId={uid}&Limit=12&Fields=PrimaryImageAspectRatio,ProductionYear,CommunityRating,UserData"
@@ -1776,7 +1776,7 @@ pub async fn get_episodes(
 ) -> Result<Value, String> {
     let uid = &profile.user_id;
     let mut path = format!(
-        "/Shows/{series_id}/Episodes?UserId={uid}&Fields=Overview,MediaSources,MediaStreams,Chapters,RunTimeTicks,UserData,PrimaryImageAspectRatio,PremiereDate,ProviderIds,Path"
+        "/Shows/{series_id}/Episodes?UserId={uid}&Fields=Overview,MediaSources,MediaStreams,Chapters,RunTimeTicks,UserData,PrimaryImageAspectRatio,PremiereDate,ProviderIds,Path,ParentLogoItemId,ParentLogoImageTag"
     );
     if let Some(sid) = season_id {
         if !sid.trim().is_empty() {
@@ -2977,12 +2977,12 @@ async fn fetch_sync_page(profile: &ServerProfile, q: &LibraryQuery) -> SyncPageF
         ("Recursive".to_string(), "true".to_string()),
         (
             "Fields".to_string(),
-            "PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,PremiereDate,ProviderIds,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,OriginalTitle,Path".to_string(),
+            "PrimaryImageAspectRatio,BasicSyncInfo,Overview,ProductionYear,PremiereDate,ProviderIds,CommunityRating,OfficialRating,Genres,MediaSources,MediaStreams,UserData,OriginalTitle,Path,ParentLogoItemId,ParentLogoImageTag".to_string(),
         ),
         ("ImageTypeLimit".to_string(), "1".to_string()),
         (
             "EnableImageTypes".to_string(),
-            "Primary,Backdrop,Thumb".to_string(),
+            "Primary,Backdrop,Thumb,Logo".to_string(),
         ),
         (
             "IncludeItemTypes".to_string(),
@@ -3728,6 +3728,56 @@ pub async fn fetch_cached_image_with_db(
     }
 
     Err(redact_urls_and_sensitive(&last_err, &host_refs))
+}
+
+/// Resolve `(item_id, query)` for requesting `/Items/{item_id}/Images/Logo?{query}`
+/// from an Emby item and optional parent Series item.
+pub fn resolve_item_logo_spec(
+    item: &serde_json::Value,
+    parent: Option<&serde_json::Value>,
+) -> Option<(String, String)> {
+    let non_empty = |v: Option<&Value>| -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mk_query = |tag: &str| format!("tag={tag}&format=Png");
+
+    if let (Some(id), Some(tag)) = (
+        non_empty(item.get("Id")),
+        non_empty(item.pointer("/ImageTags/Logo")),
+    ) {
+        return Some((id, mk_query(&tag)));
+    }
+
+    let parent_logo_id = non_empty(item.get("ParentLogoItemId")).or_else(|| {
+        if non_empty(item.get("Type")).as_deref() == Some("Episode") {
+            non_empty(item.get("SeriesId"))
+        } else {
+            None
+        }
+    });
+    if let (Some(pid), Some(ptag)) = (parent_logo_id, non_empty(item.get("ParentLogoImageTag"))) {
+        return Some((pid, mk_query(&ptag)));
+    }
+
+    if let Some(p) = parent {
+        if let (Some(pid), Some(tag)) = (
+            non_empty(p.get("Id")),
+            non_empty(p.pointer("/ImageTags/Logo")),
+        ) {
+            return Some((pid, mk_query(&tag)));
+        }
+        if let (Some(pid), Some(ptag)) = (
+            non_empty(p.get("ParentLogoItemId")),
+            non_empty(p.get("ParentLogoImageTag")),
+        ) {
+            return Some((pid, mk_query(&ptag)));
+        }
+    }
+
+    None
 }
 
 /// Backward-compatible 6-arg wrapper for callers without CatalogDb reference
@@ -4583,5 +4633,54 @@ mod tests {
 
         let _ = cdn_tx.send(());
         cdn_task.abort();
+    }
+
+    #[test]
+    fn resolve_item_logo_spec_handles_direct_parent_logo_series_fallback_and_none() {
+        let direct = json!({
+            "Id": "mov-1",
+            "Type": "Movie",
+            "ImageTags": { "Primary": "pri-1", "Logo": "logo-mov-1" }
+        });
+        assert_eq!(
+            resolve_item_logo_spec(&direct, None),
+            Some(("mov-1".to_string(), "tag=logo-mov-1&format=Png".to_string()))
+        );
+
+        let ep_with_parent_logo = json!({
+            "Id": "ep-1",
+            "Type": "Episode",
+            "SeriesId": "ser-1",
+            "ParentLogoItemId": "ser-1",
+            "ParentLogoImageTag": "logo-ser-1",
+            "ImageTags": { "Primary": "pri-ep-1" }
+        });
+        assert_eq!(
+            resolve_item_logo_spec(&ep_with_parent_logo, None),
+            Some(("ser-1".to_string(), "tag=logo-ser-1&format=Png".to_string()))
+        );
+
+        let ep_without_parent_logo_fields = json!({
+            "Id": "ep-2",
+            "Type": "Episode",
+            "SeriesId": "ser-1",
+            "ImageTags": { "Primary": "pri-ep-2" }
+        });
+        let parent_series = json!({
+            "Id": "ser-1",
+            "Type": "Series",
+            "ImageTags": { "Primary": "pri-ser-1", "Logo": "logo-series-fallback" }
+        });
+        assert_eq!(
+            resolve_item_logo_spec(&ep_without_parent_logo_fields, Some(&parent_series)),
+            Some(("ser-1".to_string(), "tag=logo-series-fallback&format=Png".to_string()))
+        );
+
+        let no_logo = json!({
+            "Id": "mov-no-logo",
+            "Type": "Movie",
+            "ImageTags": { "Primary": "pri-2" }
+        });
+        assert_eq!(resolve_item_logo_spec(&no_logo, None), None);
     }
 }

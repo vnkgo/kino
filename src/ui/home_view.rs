@@ -9,15 +9,16 @@ use crate::ui::poster_card::{
 use crate::ui::texture_cache::{cover_uv_rect, TextureCache, TexturePriority};
 use crate::ui::theme::{radii, spacing, typography, ThemeTokens};
 use crate::ui::widgets::{
-    badge_pill, ease_out_cubic, empty_state, glass_card_frame, loading_spinner,
-    paint_brand_leaf_mark, paint_icon, pill_button, primary_cta_button, render_horizontal_strip,
+    ease_out_cubic, empty_state, five_star_rating_row, frosted_glass_circle_button,
+    glass_card_frame, loading_spinner, paint_brand_leaf_mark, paint_icon, pill_button,
+    primary_cta_button, render_horizontal_strip,
 };
 use egui::epaint::{CornerRadius, Mesh, Shape, Stroke, StrokeKind};
 use egui::{
-    Align, Color32, CursorIcon, Frame, Id, IdSalt, Image, Label, Layout, Margin, Rect, RichText,
+    Align, Color32, CursorIcon, Frame, IdSalt, Image, Label, Layout, Margin, Rect, RichText,
     ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
 };
-use egui_phosphor::regular;
+use egui_phosphor::{fill, regular};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,17 +137,6 @@ fn paint_vertical_gradient(ui: &Ui, rect: Rect, top_color: Color32, bottom_color
     ui.painter().add(Shape::mesh(mesh));
 }
 
-fn paint_horizontal_gradient(ui: &Ui, rect: Rect, left_color: Color32, right_color: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left_color);
-    mesh.colored_vertex(rect.right_top(), right_color);
-    mesh.colored_vertex(rect.right_bottom(), right_color);
-    mesh.colored_vertex(rect.left_bottom(), left_color);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    ui.painter().add(Shape::mesh(mesh));
-}
-
 fn build_image_query(tag: Option<&str>, max_width: u32) -> String {
     match tag {
         Some(t) if !t.trim().is_empty() => {
@@ -254,6 +244,7 @@ fn request_poster_artwork(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_hero_badges(item: &Value) -> Vec<&'static str> {
     let mut out = Vec::new();
     let streams = item
@@ -350,6 +341,7 @@ fn extract_hero_badges(item: &Value) -> Vec<&'static str> {
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_hero_meta_line(item: &Value, lang: UiLang) -> String {
     let mut parts = Vec::with_capacity(3);
     if let Some(year) = item.get("ProductionYear").and_then(|v| v.as_u64()) {
@@ -721,15 +713,17 @@ fn render_library_category_tile(
             Color32::from_rgba_unmultiplied(10, 10, 12, 228),
         );
 
-        // 4. Border: 1px tokens.border at rest, 1.5px tokens.primary on smooth hover
-        let border_col = tokens.border.lerp_to_gamma(tokens.primary, hover_t);
-        let border_w = 1.0 + 0.5 * hover_t;
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(rounding),
-            Stroke::new(border_w, border_col),
-            StrokeKind::Inside,
-        );
+        // 4. Borderless at rest (`slothUI` aesthetic), 1.5px tokens.primary ring on smooth hover
+        if hover_t > 0.001 {
+            let border_w = egui::lerp(0.6..=1.5, hover_t);
+            let border_col = tokens.primary.gamma_multiply(hover_t);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(rounding),
+                Stroke::new(border_w, border_col),
+                StrokeKind::Inside,
+            );
+        }
 
         // 5. Title (left, 15px semibold #F5F5F7) & optional tabular ChildCount (right, 12px monospace #F5F5F7)
         let pad = 14.0;
@@ -904,14 +898,16 @@ pub fn render_home_view(
     let scroll_out = scroll_area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        // 1. Full-Bleed CinePulse Hero Carousel (min_h 480-540px)
+        // 1. Full-Bleed y=0 Hero Carousel (480–520px desktop, clamped on shorter viewports)
         if !hero_items.is_empty() {
             if state.hero_index >= hero_items.len() {
                 state.hero_index = 0;
             }
             let hero_w = ui.available_width();
+            let avail_h = ui.available_height();
             let narrow = hero_w < 900.0;
-            let hero_h = if topbar_collapsed { 496.0 } else { 520.0 };
+            let max_hero_h = if topbar_collapsed { 496.0 } else { 512.0 };
+            let hero_h = (avail_h * 0.62).clamp(360.0, max_hero_h);
             let (hero_rect, hero_resp) =
                 ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
 
@@ -950,6 +946,30 @@ pub fn render_home_view(
                 TexturePriority::Immediate,
             );
 
+            let logo_tex = crate::core::emby::resolve_item_logo_spec(active_hero, None).and_then(
+                |(logo_item_id, logo_query)| {
+                    let _ = textures.request_emby_image(
+                        rt,
+                        bus,
+                        store,
+                        image_cache,
+                        db,
+                        server_id,
+                        &logo_item_id,
+                        "Logo",
+                        &logo_query,
+                        TexturePriority::Immediate,
+                    );
+                    let cache_key = TextureCache::emby_image_key(
+                        server_id,
+                        &logo_item_id,
+                        "Logo",
+                        &logo_query,
+                    );
+                    textures.get_with_logo_metrics(&cache_key)
+                },
+            );
+
             if ui.is_rect_visible(hero_rect) {
                 if let Some((tex_id, tex_size)) = bg_tex {
                     let uv = cover_uv_rect(tex_size, hero_rect.size());
@@ -965,84 +985,39 @@ pub fn render_home_view(
                     );
                 }
 
-                // Obsidian #0A0A0C top, left & bottom scrims for crisp WCAG contrast
-                // in both Dark and Light modes while keeping upper-right artwork vibrant.
-                let top_scrim = Rect::from_min_max(
-                    hero_rect.min,
-                    pos2(hero_rect.max.x, (hero_rect.min.y + 130.0).min(hero_rect.max.y)),
-                );
-                paint_vertical_gradient(
-                    ui,
-                    top_scrim,
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 165),
-                    Color32::TRANSPARENT,
-                );
+                // Theme-aware Hero vignette scrims (Dark Obsidian vs Light Apple Silver-White)
+                // keeping right-side artwork clean and unobstructed.
+                tokens.paint_hero_vignette_scrim(ui.painter(), hero_rect, 0.58);
+                tokens.paint_hero_topbar_scrim(ui.painter(), hero_rect);
 
-                let mid_x = hero_rect.min.x + hero_w * 0.62;
-                let left_seg = Rect::from_min_max(hero_rect.min, pos2(mid_x, hero_rect.max.y));
-                let right_seg =
-                    Rect::from_min_max(pos2(mid_x, hero_rect.min.y), hero_rect.max);
-                paint_horizontal_gradient(
-                    ui,
-                    left_seg,
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 238),
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 136),
-                );
-                paint_horizontal_gradient(
-                    ui,
-                    right_seg,
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 136),
-                    Color32::TRANSPARENT,
-                );
-
-                let bot_dark = Rect::from_min_max(
-                    pos2(hero_rect.min.x, hero_rect.max.y - 310.0),
-                    hero_rect.max,
-                );
-                paint_vertical_gradient(
-                    ui,
-                    bot_dark,
-                    Color32::TRANSPARENT,
-                    Color32::from_rgba_unmultiplied(10, 10, 12, 236),
-                );
-
-                // Keep Light Mode canvas dissolve compact (40px at bottom edge) so #F5F5F7
-                // never washes out contrast behind the white Hero overview or buttons.
+                // Seamless 28px bottom dissolve into tokens.canvas
+                let dissolve_h = 28.0_f32.min(hero_rect.height());
                 let dissolve_rect = Rect::from_min_max(
-                    pos2(hero_rect.min.x, hero_rect.max.y - 40.0),
+                    pos2(hero_rect.min.x, hero_rect.max.y - dissolve_h),
                     hero_rect.max,
                 );
                 paint_vertical_gradient(ui, dissolve_rect, Color32::TRANSPARENT, tokens.canvas);
             }
 
-            let top_pad = if topbar_collapsed { 18.0 } else { 62.0 };
+            let top_pad = if topbar_collapsed { 18.0 } else { 58.0 };
             let margin_x = if narrow { 24.0 } else { spacing::PAGE_MARGIN };
 
-            // Foreground Bottom Hero Info, CTA & Right-Aligned Spec Pills + Carousel Dots
-            let hero_fg_text = Color32::from_rgb(245, 245, 247); // #F5F5F7 on cinema scrim
-            let hero_fg_muted = Color32::from_rgba_unmultiplied(245, 245, 247, 232);
-            let spec_pill_bg = Color32::from_rgba_unmultiplied(28, 28, 32, 228); // #1C1C20/90
-            let spec_pill_border = Color32::from_rgb(42, 42, 48); // #2A2A30
-            // Hero sits on an always-dark cinema scrim (#0A0A0C), so force crisp light fill + dark ink in both modes.
-            let hero_cta_tokens = ThemeTokens {
-                primary: Color32::from_rgb(245, 245, 247),
-                primary_hover: Color32::WHITE,
-                on_primary: Color32::from_rgb(10, 10, 12),
-                ..*tokens
-            };
-
-            let stack_top = (hero_rect.max.y - 232.0).max(hero_rect.min.y + top_pad + 8.0);
+            let stack_top = (hero_rect.max.y - 256.0).max(hero_rect.min.y + top_pad + 8.0);
             let content_rect = Rect::from_min_max(
                 pos2(hero_rect.min.x + margin_x, stack_top),
-                pos2(hero_rect.max.x - margin_x, hero_rect.max.y - 24.0),
+                pos2(hero_rect.max.x - margin_x, hero_rect.max.y - 20.0),
             );
             let total_cw = content_rect.width();
-            let right_col_w = if narrow { 120.0 } else { 290.0 };
-            let left_w = (total_cw - right_col_w - 16.0).max(240.0);
+            let right_col_w = if narrow { 100.0 } else { 180.0 };
+            let max_lockup_w = if narrow { 420.0 } else { 520.0 };
+            let left_w = (total_cw - right_col_w - 16.0).clamp(240.0, max_lockup_w);
 
             let left_rect = Rect::from_min_max(
                 content_rect.min,
-                pos2((content_rect.min.x + left_w).min(content_rect.max.x), content_rect.max.y),
+                pos2(
+                    (content_rect.min.x + left_w).min(content_rect.max.x),
+                    content_rect.max.y,
+                ),
             );
             let mut left_ui = ui.new_child(
                 UiBuilder::new()
@@ -1052,72 +1027,180 @@ pub fn render_home_view(
             );
             left_ui.set_clip_rect(left_rect);
 
-            // Bottom-left Info & Buttons
+            // Bottom-left Lockup: Title Art (/Images/Logo or display_lg fallback), Metadata + 5-star, Overview, Circular Glass Play + Info
             left_ui.vertical(|ui| {
                 ui.set_max_width(left_w);
                 ui.spacing_mut().item_spacing.y = 8.0;
 
-                // Rating ★ 9.4 (#FF6B1A pill) + Year · Genre · Runtime
+                // Title Art: Emby /Images/Logo or graceful large-title fallback
+                if let Some((tex_id, tex_size, avg_luma, avg_sat)) = logo_tex {
+                    let max_logo_w = left_w.min(360.0);
+                    let max_logo_h = if hero_h < 420.0 { 68.0 } else { 84.0 };
+                    let raw_w = (tex_size[0].max(1)) as f32;
+                    let raw_h = (tex_size[1].max(1)) as f32;
+                    let scale = (max_logo_w / raw_w).min(max_logo_h / raw_h);
+                    let ppp = ui.painter().pixels_per_point().max(1.0);
+                    let snap_len = |v: f32| (v * ppp).round() / ppp;
+                    let snap_pos =
+                        |p: egui::Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
+                    let draw_size = vec2(
+                        snap_len((raw_w * scale).max(1.0)),
+                        snap_len((raw_h * scale).max(1.0)),
+                    );
+
+                    if !tokens.mode.is_dark() && avg_luma > 0.62 && avg_sat < 0.18 {
+                        let (alloc_rect, _) = ui.allocate_exact_size(draw_size, Sense::hover());
+                        let logo_rect = Rect::from_min_size(snap_pos(alloc_rect.min), draw_size);
+                        Image::from_texture((tex_id, draw_size))
+                            .tint(Color32::from_rgb(29, 29, 31))
+                            .paint_at(ui, logo_rect);
+                    } else if !tokens.mode.is_dark() && avg_luma > 0.62 && avg_sat >= 0.18 {
+                        let pad = 8.0;
+                        let (cap_rect, _) = ui.allocate_exact_size(
+                            draw_size + vec2(pad * 2.0, pad * 2.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            cap_rect,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(20, 20, 24, 175),
+                        );
+                        let inner_rect = Rect::from_min_size(
+                            snap_pos(cap_rect.min + vec2(pad, pad)),
+                            draw_size,
+                        );
+                        Image::from_texture((tex_id, draw_size)).paint_at(ui, inner_rect);
+                    } else {
+                        let (alloc_rect, _) = ui.allocate_exact_size(draw_size, Sense::hover());
+                        let logo_rect = Rect::from_min_size(snap_pos(alloc_rect.min), draw_size);
+                        Image::from_texture((tex_id, draw_size)).paint_at(ui, logo_rect);
+                    }
+                } else {
+                    ui.add(
+                        Label::new(
+                            typography::display_lg(hero_name, narrow, tokens.hero_fg_primary)
+                                .strong(),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
+
+                // Compact Metadata Row: Year · [Genre] · Runtime/Server · ★★★★★ Rating
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    let mut has_prev = false;
+
+                    if let Some(year) = active_hero.get("ProductionYear").and_then(|v| v.as_u64()) {
+                        if year > 0 {
+                            ui.label(
+                                RichText::new(year.to_string())
+                                    .font(typography::label_lg_font())
+                                    .color(tokens.hero_fg_primary),
+                            );
+                            has_prev = true;
+                        }
+                    }
+
+                    if let Some(genres) = active_hero.get("Genres").and_then(|v| v.as_array()) {
+                        let first_genre = genres
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::trim)
+                            .find(|s| !s.is_empty());
+                        if let Some(genre) = first_genre {
+                            if has_prev {
+                                ui.label(
+                                    RichText::new("·")
+                                        .size(13.0)
+                                        .color(tokens.hero_fg_muted),
+                                );
+                            }
+                            Frame::new()
+                                .fill(tokens.hero_genre_fill)
+                                .stroke(Stroke::new(1.0, tokens.hero_genre_border))
+                                .corner_radius(CornerRadius::same(radii::SM as u8))
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(genre)
+                                            .font(typography::body_sm_font())
+                                            .color(tokens.hero_fg_primary),
+                                    );
+                                });
+                            has_prev = true;
+                        }
+                    }
+
+                    if let Some(ticks) = active_hero.get("RunTimeTicks").and_then(|v| v.as_f64()) {
+                        if ticks >= 600_000_000.0 {
+                            let mins = (ticks / 600_000_000.0).round() as u64;
+                            if mins > 0 {
+                                if has_prev {
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(13.0)
+                                            .color(tokens.hero_fg_muted),
+                                    );
+                                }
+                                let dur = match lang {
+                                    UiLang::Zh => format!("{mins} 分钟"),
+                                    UiLang::En => format!("{mins} min"),
+                                };
+                                ui.label(
+                                    RichText::new(dur)
+                                        .size(12.5)
+                                        .color(tokens.hero_fg_muted),
+                                );
+                                has_prev = true;
+                            }
+                        }
+                    }
+
+                    if !active_server_name.is_empty() {
+                        if has_prev {
+                            ui.label(
+                                RichText::new("·")
+                                    .size(13.0)
+                                    .color(tokens.hero_fg_muted),
+                            );
+                        }
+                        Frame::new()
+                            .fill(tokens.hero_genre_fill)
+                            .stroke(Stroke::new(1.0, tokens.hero_genre_border))
+                            .corner_radius(CornerRadius::same(radii::SM as u8))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(active_server_name)
+                                        .font(typography::label_sm_font())
+                                        .color(tokens.hero_fg_muted),
+                                );
+                            });
+                        has_prev = true;
+                    }
 
                     if let Some(rating) =
                         active_hero.get("CommunityRating").and_then(|v| v.as_f64())
                     {
                         if rating > 0.0 {
-                            Frame::new()
-                                .fill(hero_cta_tokens.primary)
-                                .corner_radius(CornerRadius::same(radii::SM as u8))
-                                .inner_margin(Margin::symmetric(7, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        ui.label(
-                                            RichText::new(regular::STAR)
-                                                .size(12.0)
-                                                .color(hero_cta_tokens.on_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{rating:.1}"))
-                                                .font(typography::label_sm_font())
-                                                .strong()
-                                                .color(hero_cta_tokens.on_primary),
-                                        );
-                                    });
-                                });
+                            if has_prev {
+                                ui.label(
+                                    RichText::new("·")
+                                        .size(13.0)
+                                        .color(tokens.hero_fg_muted),
+                                );
+                            }
+                            five_star_rating_row(
+                                ui,
+                                tokens,
+                                rating as f32,
+                                10.0,
+                                tokens.hero_fg_primary,
+                            );
                         }
                     }
-
-                    let meta_line = format_hero_meta_line(active_hero, lang);
-                    if !meta_line.is_empty() {
-                        ui.label(
-                            RichText::new(meta_line)
-                                .size(13.5)
-                                .color(hero_fg_text),
-                        );
-                    }
-
-                    if !active_server_name.is_empty() {
-                        badge_pill(
-                            ui,
-                            Color32::from_rgba_unmultiplied(10, 10, 12, 175),
-                            hero_fg_muted,
-                            active_server_name,
-                        );
-                    }
                 });
-
-                // Title: 36px bold (28px when narrow <900px)
-                ui.add(
-                    Label::new(
-                        RichText::new(hero_name)
-                            .font(typography::display_lg_font(narrow))
-                            .strong()
-                            .color(hero_fg_text),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
 
                 // 2-line Overview
                 if !hero_overview.is_empty() {
@@ -1131,8 +1214,8 @@ pub fn render_home_view(
                     ui.add(
                         Label::new(
                             RichText::new(format!("{summary}{ellipsis}"))
-                                .size(14.0)
-                                .color(hero_fg_muted),
+                                .size(13.5)
+                                .color(tokens.hero_fg_muted),
                         )
                         .wrap()
                         .selectable(false),
@@ -1141,9 +1224,9 @@ pub fn render_home_view(
 
                 ui.add_space(4.0);
 
-                // CTA Buttons: #FF6B1A 立即播放 (#1A0800 text) + #282A35 影片详情
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+                // Primary Action Row: Large 54x54 Frosted-Glass Circular Play + Label + 40x40 Info Glass Circle
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     let is_direct_playable =
                         matches!(hero_type, "Movie" | "Video" | "Episode");
                     let cta_label = if is_direct_playable {
@@ -1151,9 +1234,29 @@ pub fn render_home_view(
                     } else {
                         tr(lang, "查看剧集", "Watch Series")
                     };
-                    if primary_cta_button(ui, &hero_cta_tokens, Some(regular::PLAY), cta_label)
-                        .clicked()
-                    {
+                    let play_circle_resp = frosted_glass_circle_button(
+                        ui,
+                        tokens,
+                        54.0,
+                        fill::PLAY,
+                        false,
+                        Some(cta_label),
+                    );
+                    let play_label_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(cta_label)
+                                    .font(crate::ui::fonts::medium_font(15.0))
+                                    .strong()
+                                    .color(tokens.hero_fg_primary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0, 36.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+
+                    if play_circle_resp.clicked() || play_label_resp.clicked() {
                         if is_direct_playable {
                             action = HomeAction::PlayItem {
                                 server_id: server_id.to_string(),
@@ -1168,25 +1271,17 @@ pub fn render_home_view(
                         }
                     }
 
-                    let detail_bg = Color32::from_rgba_unmultiplied(38, 38, 43, 232); // #26262B
-                    let detail_btn = egui::Button::new(
-                        RichText::new(format!(
-                            "{}  {}",
-                            regular::INFO,
-                            tr(lang, "影片详情", "Details")
-                        ))
-                        .size(13.5)
-                        .strong()
-                        .color(hero_fg_text),
+                    ui.add_space(4.0);
+
+                    if frosted_glass_circle_button(
+                        ui,
+                        tokens,
+                        40.0,
+                        regular::INFO,
+                        false,
+                        Some(tr(lang, "影片详情", "Details")),
                     )
-                    .fill(detail_bg)
-                    .stroke(Stroke::new(1.0, spec_pill_border))
-                    .corner_radius(CornerRadius::same(radii::DEFAULT as u8))
-                    .min_size(vec2(0.0, 34.0));
-                    if ui
-                        .add(detail_btn)
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
+                    .clicked()
                     {
                         action = HomeAction::OpenDetail {
                             server_id: server_id.to_string(),
@@ -1197,15 +1292,13 @@ pub fn render_home_view(
                 });
             });
 
-            // Bottom-right Spec Pills (4K REMUX / DOLBY VISION / ATMOS) + Pill Carousel Dots
-            let hero_badges = if narrow {
-                Vec::new()
-            } else {
-                extract_hero_badges(active_hero)
-            };
-            if !hero_badges.is_empty() || hero_items.len() > 1 {
+            // Bottom-right Carousel Pill Dots (unobstructed right-side artwork)
+            if hero_items.len() > 1 {
                 let right_rect = Rect::from_min_max(
-                    pos2((content_rect.max.x - right_col_w).max(left_rect.max.x + 8.0), content_rect.min.y),
+                    pos2(
+                        (content_rect.max.x - right_col_w).max(left_rect.max.x + 8.0),
+                        content_rect.min.y,
+                    ),
                     content_rect.max,
                 );
                 let mut right_ui = ui.new_child(
@@ -1215,101 +1308,60 @@ pub fn render_home_view(
                         .layout(Layout::top_down(Align::Max)),
                 );
                 right_ui.set_clip_rect(right_rect);
-                right_ui.spacing_mut().item_spacing.y = 12.0;
-
-                let needed_h = match (!hero_badges.is_empty(), hero_items.len() > 1) {
-                    (true, true) => 46.0,
-                    (true, false) => 24.0,
-                    (false, true) => 10.0,
-                    (false, false) => 0.0,
-                };
-                let pad_top = (right_rect.height() - needed_h).max(0.0);
+                let pad_top = (right_rect.height() - 10.0).max(0.0);
                 if pad_top > 0.0 {
                     right_ui.add_space(pad_top);
                 }
 
-                if !hero_badges.is_empty() {
-                    right_ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for badge in hero_badges {
-                            Frame::new()
-                                .fill(spec_pill_bg)
-                                .stroke(Stroke::new(1.0, spec_pill_border))
-                                .corner_radius(CornerRadius::same(radii::SM as u8))
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(badge)
-                                            .font(typography::label_sm_font())
-                                            .strong()
-                                            .color(hero_fg_text),
-                                    );
-                                });
+                right_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (i, _) in hero_items.iter().enumerate() {
+                        let selected = i == state.hero_index;
+                        let dot_w = if selected { 24.0 } else { 8.0 };
+                        let (dr, dresp) =
+                            ui.allocate_exact_size(vec2(dot_w, 6.0), Sense::click());
+                        let fill = if selected {
+                            tokens.hero_fg_primary
+                        } else if dresp.hovered() {
+                            tokens.hero_fg_muted
+                        } else {
+                            tokens.hero_fg_muted.gamma_multiply(0.45)
+                        };
+                        ui.painter().rect_filled(dr, CornerRadius::same(3), fill);
+                        if dresp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.hero_index = i;
+                            state.hero_last_advance_sec = now_sec;
                         }
-                    });
-                }
-
-                if hero_items.len() > 1 {
-                    right_ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (i, _) in hero_items.iter().enumerate() {
-                            let selected = i == state.hero_index;
-                            let dot_w = if selected { 24.0 } else { 8.0 };
-                            let (dr, dresp) =
-                                ui.allocate_exact_size(vec2(dot_w, 6.0), Sense::click());
-                            let fill = if selected {
-                                hero_fg_text
-                            } else if dresp.hovered() {
-                                hero_fg_muted
-                            } else {
-                                Color32::from_rgb(110, 110, 119) // #6E6E77
-                            };
-                            ui.painter().rect_filled(dr, CornerRadius::same(3), fill);
-                            if dresp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                state.hero_index = i;
-                                state.hero_last_advance_sec = now_sec;
-                            }
-                        }
-                    });
-                }
+                    }
+                });
             }
 
-            // Carousel Prev / Next Circular Arrows
-            if hero_items.len() > 1 {
+            // Hover Prev / Next Circular Glass Chevrons
+            if hero_items.len() > 1 && hero_hovered {
                 let arrow_y = hero_rect.min.y + hero_h * 0.44;
                 let prev_rect = Rect::from_center_size(
-                    pos2(hero_rect.min.x + 24.0, arrow_y),
+                    pos2(hero_rect.min.x + 26.0, arrow_y),
                     vec2(38.0, 38.0),
                 );
                 let next_rect = Rect::from_center_size(
-                    pos2(hero_rect.max.x - 24.0, arrow_y),
+                    pos2(hero_rect.max.x - 26.0, arrow_y),
                     vec2(38.0, 38.0),
                 );
                 for (idx_dir, r, glyph) in [
                     (-1isize, prev_rect, regular::CARET_LEFT),
                     (1isize, next_rect, regular::CARET_RIGHT),
                 ] {
-                    let btn_resp = ui
-                        .interact(r, Id::unique(("hero_nav", idx_dir)), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if ui.is_rect_visible(r) {
-                        let bg = if btn_resp.hovered() {
-                            Color32::from_rgba_unmultiplied(38, 38, 43, 225)
-                        } else {
-                            Color32::from_rgba_unmultiplied(10, 10, 12, 178)
-                        };
-                        ui.painter().circle(
-                            r.center(),
-                            19.0,
-                            bg,
-                            Stroke::new(1.0, Color32::from_rgb(42, 42, 48)),
-                        );
-                        paint_icon(ui, r.center(), glyph, 17.0, hero_fg_text);
-                    }
-                    if btn_resp.clicked() {
+                    let mut nav_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(r)
+                            .id_salt(IdSalt::new(("hero_nav", idx_dir))),
+                    );
+                    if frosted_glass_circle_button(&mut nav_ui, tokens, 38.0, glyph, false, None)
+                        .clicked()
+                    {
                         let len = hero_items.len();
                         state.hero_index = if idx_dir < 0 {
                             (state.hero_index + len - 1) % len
@@ -1448,12 +1500,15 @@ pub fn render_home_view(
                                     560,
                                     TexturePriority::Visible,
                                 );
-                                let cfg = PosterCardConfig::new(
-                                    server_id,
-                                    item,
-                                    cw,
-                                    PosterAspect::Landscape16x9,
-                                );
+                                let cfg = PosterCardConfig {
+                                    borderless: true,
+                                    ..PosterCardConfig::new(
+                                        server_id,
+                                        item,
+                                        cw,
+                                        PosterAspect::Landscape16x9,
+                                    )
+                                };
                                 match render_poster_card(ui, tokens, lang, &cfg, tex) {
                                     PosterCardAction::OpenDetail
                                     | PosterCardAction::OpenPerson => {
@@ -1678,12 +1733,15 @@ pub fn render_home_view(
                                                 360,
                                                 TexturePriority::Visible,
                                             );
-                                            let cfg = PosterCardConfig::new(
-                                                server_id,
-                                                item,
-                                                card_w,
-                                                PosterAspect::Portrait2x3,
-                                            );
+                                            let cfg = PosterCardConfig {
+                                                borderless: true,
+                                                ..PosterCardConfig::new(
+                                                    server_id,
+                                                    item,
+                                                    card_w,
+                                                    PosterAspect::Portrait2x3,
+                                                )
+                                            };
                                             match render_poster_card(ui, tokens, lang, &cfg, tex) {
                                                 PosterCardAction::OpenDetail
                                                 | PosterCardAction::OpenPerson => {
@@ -1755,12 +1813,15 @@ pub fn render_home_view(
                                     560,
                                     TexturePriority::Visible,
                                 );
-                                let cfg = PosterCardConfig::new(
-                                    server_id,
-                                    item,
-                                    nw,
-                                    PosterAspect::Landscape16x9,
-                                );
+                                let cfg = PosterCardConfig {
+                                    borderless: true,
+                                    ..PosterCardConfig::new(
+                                        server_id,
+                                        item,
+                                        nw,
+                                        PosterAspect::Landscape16x9,
+                                    )
+                                };
                                 match render_poster_card(ui, tokens, lang, &cfg, tex) {
                                     PosterCardAction::OpenDetail
                                     | PosterCardAction::OpenPerson => {
@@ -1861,12 +1922,15 @@ pub fn render_home_view(
                                     360,
                                     TexturePriority::Visible,
                                 );
-                                let cfg = PosterCardConfig::new(
-                                    server_id,
-                                    item,
-                                    poster_w,
-                                    PosterAspect::Portrait2x3,
-                                );
+                                let cfg = PosterCardConfig {
+                                    borderless: true,
+                                    ..PosterCardConfig::new(
+                                        server_id,
+                                        item,
+                                        poster_w,
+                                        PosterAspect::Portrait2x3,
+                                    )
+                                };
                                 match render_poster_card(ui, tokens, lang, &cfg, tex) {
                                     PosterCardAction::OpenDetail
                                     | PosterCardAction::OpenPerson => {
@@ -2152,16 +2216,43 @@ mod tests {
         );
         assert!(texts.iter().any(|(_, t)| t == "星际穿越"));
         assert!(texts.iter().any(|(_, t)| t.contains("立即播放")));
-        assert!(texts.iter().any(|(_, t)| t.contains("影片详情")));
-        assert!(texts.iter().any(|(_, t)| t == "4K REMUX"));
-        assert!(texts.iter().any(|(_, t)| t == "DOLBY VISION"));
-        assert!(texts.iter().any(|(_, t)| t == "ATMOS"));
+        assert!(texts.iter().any(|(_, t)| t == "9.4"));
+        assert!(texts.iter().any(|(_, t)| t == "科幻"));
         assert!(texts.iter().any(|(_, t)| t == "继续观看"));
         assert!(texts.iter().any(|(_, t)| t == "媒体库"));
         assert!(texts.iter().any(|(_, t)| t == "海报墙 · 最近添加"));
         assert!(texts.iter().any(|(_, t)| t == "4K 原盘"));
         assert!(texts.iter().any(|(_, t)| t == "842"));
         assert!(!texts.iter().any(|(_, t)| t == "0"));
+
+        // Verify 54x54 circular frosted-glass play button (r=27) & 40x40 info glass button (r=20)
+        let has_play_circle = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Circle(c) if (c.radius - 27.0).abs() <= 1.0 && c.fill == tokens.hero_circle_glass_fill
+            )
+        });
+        assert!(has_play_circle, "Home Hero must render 54x54 frosted-glass circular play button");
+        let has_info_circle = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Circle(c) if (c.radius - 20.0).abs() <= 1.0 && c.fill == tokens.hero_circle_glass_fill
+            )
+        });
+        assert!(has_info_circle, "Home Hero must render 40x40 circular glass info button");
+
+        // Verify Home shelves use borderless resting cards (`12px` rounded rects without `1px tokens.border` stroke)
+        let has_bordered_card_at_rest = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                    && r.stroke == Stroke::new(1.0, tokens.border)
+            )
+        });
+        assert!(
+            !has_bordered_card_at_rest,
+            "Home shelves & category tiles must be borderless at rest"
+        );
 
         // Run one settle frame with active_username set, then click Continue Watching "查看全部"
         state.active_username = Some("Shinji".into());
@@ -2282,7 +2373,7 @@ mod tests {
     }
 
     #[test]
-    fn light_mode_hero_cta_and_rating_use_crisp_white_on_dark_scrim() {
+    fn light_mode_hero_uses_silver_white_scrim_dark_ink_and_topbar_scrim() {
         fn collect_colored_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, String, Color32)> {
             fn walk(shape: &Shape, out: &mut Vec<(Rect, String, Color32)>) {
                 match shape {
@@ -2292,27 +2383,6 @@ mod tests {
                             .or_else(|| ts.galley.job.sections.first().map(|s| s.format.color))
                             .unwrap_or(Color32::TRANSPARENT);
                         out.push((ts.visual_bounding_rect(), ts.galley.text().to_string(), col));
-                    }
-                    Shape::Vec(v) => {
-                        for s in v {
-                            walk(s, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut out = Vec::new();
-            for cs in shapes {
-                walk(&cs.shape, &mut out);
-            }
-            out
-        }
-
-        fn collect_filled_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32)> {
-            fn walk(shape: &Shape, out: &mut Vec<(Rect, Color32)>) {
-                match shape {
-                    Shape::Rect(rs) if rs.fill != Color32::TRANSPARENT => {
-                        out.push((rs.rect, rs.fill));
                     }
                     Shape::Vec(v) => {
                         for s in v {
@@ -2344,6 +2414,7 @@ mod tests {
                         "Type": "Movie",
                         "Overview": "穿越虫洞寻找家园",
                         "ProductionYear": 2014,
+                        "Genres": ["科幻"],
                         "CommunityRating": 8.9,
                         "BackdropImageTags": ["bd-1"]
                     }
@@ -2386,31 +2457,494 @@ mod tests {
         out.textures_delta.clear();
 
         let texts = collect_colored_texts(&out.shapes);
-        let rects = collect_filled_rects(&out.shapes);
-        let crisp_fill = Color32::from_rgb(245, 245, 247);
-        let obsidian_ink = Color32::from_rgb(10, 10, 12);
+        let dark_ink = Color32::from_rgb(29, 29, 31); // #1D1D1F
 
-        let (rating_rect, _, rating_col) = texts
+        let (_, _, title_col) = texts
+            .iter()
+            .find(|(_, t, _)| t == "星际穿越")
+            .cloned()
+            .expect("hero fallback title");
+        assert_eq!(title_col, dark_ink, "Light mode hero title must use #1D1D1F");
+
+        let (_, _, rating_col) = texts
             .iter()
             .find(|(_, t, _)| t == "8.9")
             .cloned()
             .expect("hero rating text 8.9");
-        assert_eq!(rating_col, obsidian_ink);
-        assert!(
-            rects.iter().any(|(r, c)| *c == crisp_fill && r.contains(rating_rect.center())),
-            "hero rating pill in Light mode must have #F5F5F7 fill"
-        );
+        assert_eq!(rating_col, dark_ink, "Light mode hero rating must use #1D1D1F");
 
-        let (cta_rect, _, cta_col) = texts
+        let (_, _, cta_col) = texts
             .iter()
             .find(|(_, t, _)| t.contains("立即播放"))
             .cloned()
             .expect("hero primary CTA 立即播放");
-        assert_eq!(cta_col, obsidian_ink);
+        assert_eq!(cta_col, dark_ink, "Light mode play CTA label must use #1D1D1F");
+
+        let has_silver_topbar_scrim = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == Color32::from_rgba_unmultiplied(245, 245, 247, 215))
+            )
+        });
         assert!(
-            rects.iter().any(|(r, c)| *c == crisp_fill && r.contains(cta_rect.center())),
-            "hero primary CTA in Light mode must have #F5F5F7 fill"
+            has_silver_topbar_scrim,
+            "Light mode hero must paint y=0..72px Apple silver-white topbar scrim"
         );
+
+        let has_light_glass_circle = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Circle(c) if (c.radius - 27.0).abs() <= 1.0 && c.fill == light.hero_circle_glass_fill
+            )
+        });
+        assert!(has_light_glass_circle, "Light mode hero play button must use light frosted glass fill");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn home_hero_renders_logo_contrast_modes_and_text_fallback() {
+        let (rt, bus, _rx, store, image_cache, mut textures, tmp_dir) = make_test_deps();
+        let ctx = egui::Context::default();
+
+        let bundle = CachedHomePayload {
+            bundle: json!({
+                "views": [],
+                "resume": [],
+                "featured": [
+                    {
+                        "Id": "f-logo-1",
+                        "Name": "银翼杀手 2049",
+                        "Type": "Movie",
+                        "Overview": "复制人调查尘封的秘密",
+                        "ProductionYear": 2017,
+                        "Genres": ["科幻"],
+                        "CommunityRating": 9.0,
+                        "BackdropImageTags": ["bd-logo-1"],
+                        "ImageTags": { "Logo": "tag-logo-1" }
+                    }
+                ],
+                "nextUp": [],
+                "latestByLibrary": []
+            }),
+            updated_at_ms: 0,
+            from_cache: false,
+        };
+
+        let logo_key = TextureCache::emby_image_key(
+            "srv-1",
+            "f-logo-1",
+            "Logo",
+            "tag=tag-logo-1&format=Png",
+        );
+
+        // 1. Before Logo is decoded -> graceful text title fallback
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        let mut state = HomeViewState::default();
+        let mut out_fallback = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_home_view(
+                    ui,
+                    &dark,
+                    UiLang::Zh,
+                    &mut state,
+                    Some(&bundle),
+                    false,
+                    false,
+                    "srv-1",
+                    "Home NAS",
+                    None,
+                    0,
+                    false,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &store,
+                    &image_cache,
+                    None,
+                );
+            },
+        );
+        out_fallback.textures_delta.clear();
+        let fallback_texts = collect_text_shapes(&out_fallback.shapes);
+        assert!(
+            fallback_texts.iter().any(|(_, t)| t == "银翼杀手 2049"),
+            "when Logo is absent or pending, hero must render display_lg fallback title"
+        );
+
+        // 2. White monochrome Logo in Light mode -> tinted #1D1D1F without dark capsule
+        let white_logo_rgba = vec![250, 250, 252, 255].repeat(200 * 50);
+        textures.on_texture_decoded(
+            &ctx,
+            logo_key.clone(),
+            200,
+            50,
+            white_logo_rgba.clone(),
+            white_logo_rgba.len(),
+        );
+        let light = ThemeTokens::for_mode(ThemeMode::Light);
+        let mut out_white_light = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_home_view(
+                    ui,
+                    &light,
+                    UiLang::Zh,
+                    &mut state,
+                    Some(&bundle),
+                    false,
+                    false,
+                    "srv-1",
+                    "Home NAS",
+                    None,
+                    0,
+                    false,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &store,
+                    &image_cache,
+                    None,
+                );
+            },
+        );
+        out_white_light.textures_delta.clear();
+        let white_light_texts = collect_text_shapes(&out_white_light.shapes);
+        assert!(
+            !white_light_texts.iter().any(|(_, t)| t == "银翼杀手 2049"),
+            "when Logo texture is loaded, hero must render Logo instead of duplicate text title"
+        );
+        let logo_tex_id = textures.get(&logo_key).unwrap();
+        let has_tinted_logo = out_white_light.shapes.iter().any(|cs| match &cs.shape {
+            Shape::Rect(r) => {
+                r.fill_texture_id() == logo_tex_id && r.fill == Color32::from_rgb(29, 29, 31)
+            }
+            Shape::Mesh(m) => {
+                m.texture_id == logo_tex_id
+                    && m.vertices
+                        .iter()
+                        .all(|v| v.color == Color32::from_rgb(29, 29, 31))
+            }
+            _ => false,
+        });
+        assert!(
+            has_tinted_logo,
+            "Light mode white/silver Logo must be tinted #1D1D1F"
+        );
+
+        // 3. Bright colored Logo in Light mode -> soft dark-mist translucent capsule behind Logo
+        let bright_gold_rgba = vec![255, 210, 40, 255].repeat(200 * 50);
+        textures.on_texture_decoded(
+            &ctx,
+            logo_key.clone(),
+            200,
+            50,
+            bright_gold_rgba.clone(),
+            bright_gold_rgba.len(),
+        );
+        let mut out_colored_light = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_home_view(
+                    ui,
+                    &light,
+                    UiLang::Zh,
+                    &mut state,
+                    Some(&bundle),
+                    false,
+                    false,
+                    "srv-1",
+                    "Home NAS",
+                    None,
+                    0,
+                    false,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &store,
+                    &image_cache,
+                    None,
+                );
+            },
+        );
+        out_colored_light.textures_delta.clear();
+        let has_dark_mist_capsule = out_colored_light.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                    && r.fill == Color32::from_rgba_unmultiplied(20, 20, 24, 175)
+            )
+        });
+        assert!(
+            has_dark_mist_capsule,
+            "Light mode bright colored Logo must render soft dark-mist capsule behind Logo"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn home_hero_circular_play_and_info_buttons_emit_actions() {
+        let (rt, bus, _rx, store, image_cache, mut textures, tmp_dir) = make_test_deps();
+        let ctx = egui::Context::default();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let mut state = HomeViewState::default();
+        let bundle = CachedHomePayload {
+            bundle: json!({
+                "views": [],
+                "resume": [],
+                "featured": [
+                    {
+                        "Id": "m-cta-1",
+                        "Name": "沙丘 2",
+                        "Type": "Movie",
+                        "Overview": "沙漠史诗",
+                        "ProductionYear": 2024,
+                        "BackdropImageTags": ["bd-cta-1"]
+                    }
+                ],
+                "nextUp": [],
+                "latestByLibrary": []
+            }),
+            updated_at_ms: 0,
+            from_cache: false,
+        };
+
+        let mut settle = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_home_view(
+                    ui,
+                    &tokens,
+                    UiLang::En,
+                    &mut state,
+                    Some(&bundle),
+                    false,
+                    false,
+                    "srv-1",
+                    "Home NAS",
+                    None,
+                    0,
+                    false,
+                    &mut textures,
+                    rt.handle(),
+                    &bus,
+                    &store,
+                    &image_cache,
+                    None,
+                );
+            },
+        );
+        settle.textures_delta.clear();
+
+        let play_circle_center = settle
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Circle(c) if (c.radius - 27.0).abs() <= 1.0 => Some(c.center),
+                _ => None,
+            })
+            .expect("54x54 play circle present");
+
+        let info_circle_center = settle
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Circle(c) if (c.radius - 20.0).abs() <= 1.0 => Some(c.center),
+                _ => None,
+            })
+            .expect("40x40 info circle present");
+
+        let mut play_act = HomeAction::None;
+        for (dt, pressed) in [(0.05, true), (0.10, false)] {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(dt),
+                    events: vec![
+                        egui::Event::PointerMoved(play_circle_center),
+                        egui::Event::PointerButton {
+                            pos: play_circle_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    play_act = render_home_view(
+                        ui,
+                        &tokens,
+                        UiLang::En,
+                        &mut state,
+                        Some(&bundle),
+                        false,
+                        false,
+                        "srv-1",
+                        "Home NAS",
+                        None,
+                        0,
+                        false,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &store,
+                        &image_cache,
+                        None,
+                    );
+                },
+            );
+            o.textures_delta.clear();
+        }
+        assert_eq!(
+            play_act,
+            HomeAction::PlayItem {
+                server_id: "srv-1".into(),
+                item_id: "m-cta-1".into()
+            }
+        );
+
+        let mut info_act = HomeAction::None;
+        for (dt, pressed) in [(0.20, true), (0.25, false)] {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(dt),
+                    events: vec![
+                        egui::Event::PointerMoved(info_circle_center),
+                        egui::Event::PointerButton {
+                            pos: info_circle_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    info_act = render_home_view(
+                        ui,
+                        &tokens,
+                        UiLang::En,
+                        &mut state,
+                        Some(&bundle),
+                        false,
+                        false,
+                        "srv-1",
+                        "Home NAS",
+                        None,
+                        0,
+                        false,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &store,
+                        &image_cache,
+                        None,
+                    );
+                },
+            );
+            o.textures_delta.clear();
+        }
+        assert!(matches!(
+            info_act,
+            HomeAction::OpenDetail { ref server_id, ref item_id, .. }
+                if server_id == "srv-1" && item_id == "m-cta-1"
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn home_shelves_are_borderless_at_rest_across_16_9_and_2_3_and_themes() {
+        let (rt, bus, _rx, store, image_cache, mut textures, tmp_dir) = make_test_deps();
+        let ctx = egui::Context::default();
+        let bundle = CachedHomePayload {
+            bundle: json!({
+                "views": [
+                    { "Id": "v-1", "Name": "Movies", "CollectionType": "movies", "ChildCount": 120 }
+                ],
+                "resume": [
+                    { "Id": "r-1", "Name": "Resume 1", "Type": "Movie", "ProductionYear": 2024 }
+                ],
+                "featured": [
+                    { "Id": "f-1", "Name": "Featured 1", "Type": "Movie", "ProductionYear": 2024, "BackdropImageTags": ["bd-1"] }
+                ],
+                "nextUp": [
+                    { "Id": "n-1", "Name": "Next Up 1", "Type": "Episode", "SeriesName": "Show", "ParentIndexNumber": 1, "IndexNumber": 2 }
+                ],
+                "latestByLibrary": [
+                    {
+                        "libraryId": "lib-1",
+                        "libraryName": "Latest Movies",
+                        "items": [{ "Id": "l-1", "Name": "Latest 1", "Type": "Movie", "ProductionYear": 2025 }]
+                    }
+                ]
+            }),
+            updated_at_ms: 0,
+            from_cache: false,
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let tokens = ThemeTokens::for_mode(mode);
+            let mut state = HomeViewState::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 2200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_home_view(
+                        ui,
+                        &tokens,
+                        UiLang::En,
+                        &mut state,
+                        Some(&bundle),
+                        false,
+                        false,
+                        "srv-1",
+                        "Home NAS",
+                        None,
+                        0,
+                        false,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &store,
+                        &image_cache,
+                        None,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+
+            let has_rest_border = out.shapes.iter().any(|cs| {
+                matches!(
+                    &cs.shape,
+                    Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                        && r.stroke == Stroke::new(1.0, tokens.border)
+                )
+            });
+            assert!(
+                !has_rest_border,
+                "{mode:?} home 16:9, 2:3, and category shelves must omit 1px rest borders"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2508,7 +3042,7 @@ mod tests {
                 assert_shape_meshes_premultiplied(&cs.shape, &mut raw_mesh_count);
             }
             assert!(
-                raw_mesh_count >= 5,
+                raw_mesh_count >= 4,
                 "{mode:?} home Hero must emit gradient Mesh shapes (got {raw_mesh_count})"
             );
 

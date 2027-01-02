@@ -49,7 +49,7 @@ use crate::ui::glass_blur::{destroy_gl_resources, paint_ambient_backdrop};
 use crate::ui::home_view::{
     render_home_view, render_onboarding_welcome, HomeAction, HomeViewState,
 };
-use crate::ui::i18n::{tr, UiLang};
+use crate::ui::i18n::{common, tr, UiLang};
 use crate::ui::library_view::{
     render_library_view, LibraryAction, LibraryFilterMode, LibraryServerScope, LibrarySortBy,
     LibraryViewState,
@@ -74,7 +74,6 @@ use crate::ui::settings_sheet::{
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarActiveRoute, SidebarInput, SidebarMode, SidebarState,
-    SIDEBAR_DESKTOP_BREAKPOINT,
 };
 use crate::ui::subtitle_search_dialog::{
     render_subtitle_search_dialog, SubtitleDialogMode, SubtitleMountTarget,
@@ -86,7 +85,7 @@ use crate::ui::theater_player::{
     TheaterPopover,
 };
 use crate::ui::theme::{apply_egui_style, ThemeMode, ThemeTokens};
-use crate::ui::topbar::{render_topbar, TopbarAction, TopbarState};
+use crate::ui::topbar::{render_topbar, TopbarAction, TopbarNavTab, TopbarState};
 use crate::ui::widgets::toast_banner;
 use crate::win32::{overlay_sync, window_chrome};
 use eframe::glow::HasContext as _;
@@ -363,6 +362,33 @@ pub struct NervCinemaApp {
     pending_overlay_screenshot: Option<tokio::sync::oneshot::Sender<Arc<egui::ColorImage>>>,
 }
 
+fn should_force_popout_for_transparency(
+    transparency_supported: bool,
+    can_use_inprocess_libmpv: bool,
+    inprocess_libmpv_active: bool,
+) -> bool {
+    !transparency_supported && !can_use_inprocess_libmpv && !inprocess_libmpv_active
+}
+
+fn compute_clear_color(
+    theater_active: bool,
+    embedded: bool,
+    inprocess_libmpv_active: bool,
+    theme: ThemeMode,
+) -> [f32; 4] {
+    if theater_active && embedded {
+        if inprocess_libmpv_active {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        }
+    } else {
+        ThemeTokens::for_mode(theme)
+            .canvas
+            .to_normalized_gamma_f32()
+    }
+}
+
 fn detect_gl_alpha_support(gl: &eframe::glow::Context) -> bool {
     unsafe {
         for _ in 0..8 {
@@ -410,11 +436,6 @@ impl NervCinemaApp {
 
         let gl_alpha_ok = cc.gl.as_deref().map(detect_gl_alpha_support).unwrap_or(false);
         let transparency_supported = overlay_sync::check_transparency_support(gl_alpha_ok);
-        if !transparency_supported {
-            eprintln!(
-                "[nerv-cinema] OpenGL RGBA or DWM composition unavailable; falling back to popout MPV mode"
-            );
-        }
 
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -436,6 +457,14 @@ impl NervCinemaApp {
         let stream_proxy = Arc::new(StreamProxyManager::default());
         let thumbnails = Arc::new(ThumbnailManager::with_config_dir(config_dir.clone()));
         let mpv = Arc::new(MpvEngine::default());
+        mpv.set_egui_ctx(cc.egui_ctx.clone());
+        let can_inprocess_libmpv = mpv.can_use_inprocess_libmpv();
+        if should_force_popout_for_transparency(transparency_supported, can_inprocess_libmpv, false)
+        {
+            eprintln!(
+                "[nerv-cinema] OpenGL RGBA or DWM composition unavailable; falling back to popout MPV mode"
+            );
+        }
 
         let prefs = store.load_native_ui_prefs();
         let lang = UiLang::from_pref_str(&prefs.ui_lang);
@@ -452,7 +481,11 @@ impl NervCinemaApp {
                 .filter(|id| srvs.iter().any(|s| &s.id == id))
                 .or_else(|| srvs.first().map(|s| s.id.clone()));
             let mut ps = cfg.player_settings.clone().clamped();
-            if !transparency_supported {
+            if should_force_popout_for_transparency(
+                transparency_supported,
+                can_inprocess_libmpv,
+                false,
+            ) {
                 ps.popout_mpv = true;
             }
             let mut merged_series = cfg.series_prefs.clone();
@@ -475,7 +508,7 @@ impl NervCinemaApp {
         };
 
         let watch_sync_count = sync::load_watch_sync_state(&config_dir).entries.len();
-        let mpv_available = MpvEngine::find_mpv_binary().is_ok();
+        let mpv_available = MpvEngine::find_mpv_binary().is_ok() || can_inprocess_libmpv;
         let (resolved_sub_font, _) = resolve_clean_sub_font(&settings.sub_font);
 
         let mut settings_sheet = SettingsSheetState::default();
@@ -1919,7 +1952,11 @@ impl NervCinemaApp {
         let bus = self.bus.clone();
         let main_hwnd = self.main_hwnd;
         let mut settings = self.settings.clone();
-        if !self.transparency_supported {
+        if should_force_popout_for_transparency(
+            self.transparency_supported,
+            self.mpv.can_use_inprocess_libmpv(),
+            self.mpv.is_inprocess_libmpv_active(),
+        ) {
             settings.popout_mpv = true;
         }
         let embedded = !(opts.force_popout.unwrap_or(settings.popout_mpv));
@@ -2361,7 +2398,11 @@ impl NervCinemaApp {
         let bus = self.bus.clone();
         let main_hwnd = self.main_hwnd;
         let mut settings = self.settings.clone();
-        if !self.transparency_supported {
+        if should_force_popout_for_transparency(
+            self.transparency_supported,
+            self.mpv.can_use_inprocess_libmpv(),
+            self.mpv.is_inprocess_libmpv_active(),
+        ) {
             settings.popout_mpv = true;
         }
         let embedded = !(force_popout.unwrap_or(settings.popout_mpv));
@@ -4305,7 +4346,11 @@ impl NervCinemaApp {
             .filter(|id| self.servers.iter().any(|s| &s.id == id))
             .or_else(|| self.servers.first().map(|s| s.id.clone()));
         self.settings = cfg.player_settings.clamped();
-        if !self.transparency_supported {
+        if should_force_popout_for_transparency(
+            self.transparency_supported,
+            self.mpv.can_use_inprocess_libmpv(),
+            self.mpv.is_inprocess_libmpv_active(),
+        ) {
             self.settings.popout_mpv = true;
         }
         self.trakt_status = PublicTraktStatus::from(&cfg.trakt_config);
@@ -5762,7 +5807,11 @@ impl NervCinemaApp {
                 }
             }
             TheaterAction::TogglePopout => {
-                if !self.transparency_supported {
+                if should_force_popout_for_transparency(
+                    self.transparency_supported,
+                    self.mpv.can_use_inprocess_libmpv(),
+                    self.mpv.is_inprocess_libmpv_active(),
+                ) {
                     self.push_toast(
                         tr(
                             self.lang,
@@ -5998,6 +6047,17 @@ impl NervCinemaApp {
                     window_chrome::ensure_theater_sync(hwnd, active_vh, ov_h);
                 }
             }
+            TheaterAction::StartWindowDrag => {
+                if !self.theater.is_fullscreen {
+                    if self.overlay_hwnd.is_some() {
+                        if let Some(hwnd) = self.main_hwnd {
+                            window_chrome::start_window_drag(hwnd);
+                        }
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                }
+            }
             TheaterAction::CloseWindow => {
                 self.exit_player(ctx);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -6192,8 +6252,9 @@ impl NervCinemaApp {
         let composite_mpv = p.composite_mpv.unwrap_or(false)
             && self.theater.active
             && self.theater.mpv_state.embedded;
+        let libmpv_active = self.mpv.is_inprocess_libmpv_active();
 
-        if composite_mpv {
+        if composite_mpv && !libmpv_active {
             self.theater.last_mouse_move_instant = Instant::now();
             let (ov_tx, ov_rx) = tokio::sync::oneshot::channel::<Arc<egui::ColorImage>>();
             self.pending_overlay_screenshot = Some(ov_tx);
@@ -6317,7 +6378,23 @@ impl NervCinemaApp {
             return;
         }
 
-        let canvas_bg = ThemeTokens::for_mode(self.theme).canvas;
+        if composite_mpv && libmpv_active {
+            self.theater.last_mouse_move_instant = Instant::now();
+        }
+        let canvas_bg = if self.theater.active && self.theater.mpv_state.embedded {
+            Color32::BLACK
+        } else {
+            ThemeTokens::for_mode(self.theme).canvas
+        };
+        let mode_label = if composite_mpv && libmpv_active {
+            "LibmpvOpenGL"
+        } else {
+            "GpuFramebuffer"
+        };
+        let mpv_video_size = (composite_mpv && libmpv_active).then_some([
+            self.theater.mpv_state.video_width,
+            self.theater.mpv_state.video_height,
+        ]);
         let rt = self.rt.clone();
         let reply_slot = Arc::new(Mutex::new(Some(reply)));
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -6343,12 +6420,16 @@ impl NervCinemaApp {
                     rgba.save(&out_path)
                         .map_err(|e| format!("save GPU screenshot failed: {e}"))?;
                     let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                    Ok(json!({
-                        "mode": "GpuFramebuffer",
+                    let mut out = json!({
+                        "mode": mode_label,
                         "width": w,
                         "height": h,
                         "bytes": bytes
-                    }))
+                    });
+                    if let Some(vs) = mpv_video_size {
+                        out["mpvVideoSize"] = json!(vs);
+                    }
+                    Ok(out)
                 })
                 .await
                 .map_err(|e| format!("join screenshot task failed: {e}"))
@@ -6393,6 +6474,30 @@ impl NervCinemaApp {
                 let mode = SidebarMode::from_pref_str(p.mode.as_deref().unwrap_or("hover"));
                 self.set_sidebar_mode(mode);
                 Ok(json!({ "sidebarMode": mode.as_pref_str() }))
+            }
+            "set_sidebar_drawer" => {
+                let open = p
+                    .open
+                    .or(p.drawer)
+                    .or(p.enabled)
+                    .unwrap_or(!self.sidebar_state.drawer_open);
+                self.sidebar_state.drawer_open = open;
+                if !open && self.sidebar_state.mode == SidebarMode::Pinned {
+                    self.set_sidebar_mode(SidebarMode::Hover);
+                }
+                ctx.request_repaint();
+                Ok(json!({
+                    "sidebarDrawerOpen": self.sidebar_state.drawer_open,
+                    "sidebarMode": self.sidebar_state.mode.as_pref_str(),
+                }))
+            }
+            "set_preplay_expanded" => {
+                let expanded = p.open.or(p.enabled).unwrap_or(true);
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique("detail_test_preplay_expanded"), expanded);
+                });
+                ctx.request_repaint();
+                Ok(json!({ "preplayExpanded": expanded }))
             }
             "set_libraries_open" => {
                 let open = p.open.unwrap_or(!self.sidebar_state.libs_open);
@@ -6710,6 +6815,28 @@ impl NervCinemaApp {
                 };
                 Ok(json!({ "open": open }))
             }
+            "open_video_controls" => {
+                self.theater.last_mouse_move_instant = Instant::now();
+                let open = p.open.unwrap_or(true);
+                self.theater.active_popover = if open {
+                    TheaterPopover::VideoControls
+                } else {
+                    TheaterPopover::None
+                };
+                ctx.request_repaint();
+                Ok(json!({ "open": open }))
+            }
+            "open_more_menu" => {
+                self.theater.last_mouse_move_instant = Instant::now();
+                let open = p.open.unwrap_or(true);
+                self.theater.active_popover = if open {
+                    TheaterPopover::MoreMenu
+                } else {
+                    TheaterPopover::None
+                };
+                ctx.request_repaint();
+                Ok(json!({ "open": open }))
+            }
             "toggle_danmaku" => {
                 let next_enabled = p.enabled.unwrap_or(!self.settings.danmaku_enabled);
                 self.handle_danmaku_action(DanmakuAction::ToggleEnabled(next_enabled));
@@ -6717,6 +6844,7 @@ impl NervCinemaApp {
             }
             "toggle_stats" => {
                 self.theater.show_stats = p.open.unwrap_or(!self.theater.show_stats);
+                ctx.request_repaint();
                 Ok(json!({ "showStats": self.theater.show_stats }))
             }
             "select_server" => {
@@ -6808,6 +6936,9 @@ impl NervCinemaApp {
     }
 
     fn publish_test_state(&self) {
+        if !self.test_driver.is_enabled() {
+            return;
+        }
         let home_row_count = self
             .home_bundle
             .as_ref()
@@ -6860,6 +6991,7 @@ impl NervCinemaApp {
             detail_item_id,
             detail_loaded: !self.detail_view.loading && self.detail_view.item.is_some(),
             mpv_running: snap.running,
+            mpv_backend: self.mpv.backend_label().to_string(),
             mpv_state: TestMpvState {
                 time_pos: snap.time_pos,
                 duration: snap.duration,
@@ -6871,6 +7003,7 @@ impl NervCinemaApp {
                 secondary_sid: snap.secondary_sid,
                 sub_text: snap.sub_text.clone(),
                 secondary_sub_text: snap.secondary_sub_text.clone(),
+                hwdec_current: snap.hwdec_current.clone(),
             },
             hwnd_rects: TestHwndRects {
                 main: main_rect,
@@ -6885,6 +7018,8 @@ impl NervCinemaApp {
             settings_open: self.settings_sheet.open
                 || matches!(self.current_route(), AppRoute::Settings),
             episodes_drawer_open: self.theater.episodes_drawer_open,
+            sidebar_drawer_open: self.sidebar_state.drawer_open
+                || self.sidebar_state.mode == SidebarMode::Pinned,
         });
     }
 
@@ -7018,17 +7153,19 @@ fn find_thread_window_by_title(_target_title: &str, _exclude_hwnd: isize) -> Opt
 
 impl eframe::App for NervCinemaApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.mpv.destroy_gl_resources(gl);
+        }
         destroy_gl_resources(gl);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.theater.active && self.theater.mpv_state.embedded {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            ThemeTokens::for_mode(self.theme)
-                .canvas
-                .to_normalized_gamma_f32()
-        }
+        compute_clear_color(
+            self.theater.active,
+            self.theater.mpv_state.embedded,
+            self.mpv.is_inprocess_libmpv_active(),
+            self.theme,
+        )
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -7075,12 +7212,28 @@ impl eframe::App for NervCinemaApp {
                 ctx.request_repaint_after(wait);
             }
         }
-        self.process_test_actions(ctx);
+        if self.test_driver.is_enabled() {
+            self.process_test_actions(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let tokens = ThemeTokens::for_mode(self.theme);
+
+        // Unconditionally drain pending libmpv GL init / teardown every frame on ViewportId::ROOT
+        // regardless of self.theater.active so first-play init and post-exit teardown never deadlock.
+        if self.mpv.has_pending_render_work() {
+            let mpv_gl = self.mpv.clone();
+            let ctx_gl = ctx.clone();
+            let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                mpv_gl.process_gl_render_work(painter.gl(), &ctx_gl);
+            });
+            ui.painter().add(egui::PaintCallback {
+                rect: egui::Rect::from_min_size(ctx.content_rect().min, vec2(1.0, 1.0)),
+                callback: Arc::new(cb),
+            });
+        }
 
         // Global Ctrl+K / Cmd+K shortcut when not in embedded theater mode
         if !self.theater.active && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
@@ -7098,7 +7251,62 @@ impl eframe::App for NervCinemaApp {
                 }
             }
 
-            if self.theater.active && self.theater.mpv_state.embedded {
+            if self.theater.active
+                && self.theater.mpv_state.embedded
+                && self.mpv.is_inprocess_libmpv_active()
+            {
+                // Single-Window In-Process libmpv OpenGL Composition on ViewportId::ROOT.
+                // Do not spawn or bind NERV-Theater-Overlay or VideoHost; render video + HUD on the
+                // same OpenGL canvas so Dual Kawase Liquid Glass blurs live video at 120Hz.
+                if let (Some(main_h), Some(ov_h)) = (self.main_hwnd, self.overlay_hwnd.take()) {
+                    overlay_sync::unbind_overlay(main_h, ov_h);
+                }
+                let srv_ref = self.active_server().cloned();
+                let mut act = TheaterAction::None;
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
+                        let stage_rect = ctx.content_rect();
+                        ui.painter().rect_filled(
+                            stage_rect,
+                            egui::epaint::CornerRadius::ZERO,
+                            Color32::BLACK,
+                        );
+                        let mpv_gl = self.mpv.clone();
+                        let ctx_gl = ctx.clone();
+                        let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                            let vp = info.viewport_in_pixels();
+                            let rect_phys =
+                                [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px];
+                            let gl = painter.gl();
+                            mpv_gl.process_gl_render_work(gl, &ctx_gl);
+                            mpv_gl.render_gl_frame(gl, rect_phys, painter.intermediate_fbo());
+                        });
+                        ui.painter().add(egui::PaintCallback {
+                            rect: stage_rect,
+                            callback: Arc::new(cb),
+                        });
+                        act = render_theater_overlay(
+                            ui,
+                            &tokens,
+                            self.lang,
+                            &mut self.settings,
+                            srv_ref.as_ref(),
+                            &mut self.theater,
+                            &mut self.textures,
+                            self.rt.handle(),
+                            &self.bus,
+                            &self.thumbnails,
+                        );
+                    });
+                self.handle_theater_action(&ctx, act);
+                if let Some(season_id) = self.theater.pending_season_select.take() {
+                    self.fetch_theater_season_episodes(&season_id);
+                }
+                self.render_shared_dialogs(&ctx, &tokens);
+                self.publish_test_state();
+                return;
+            } else if self.theater.active && self.theater.mpv_state.embedded {
                 // Paint solid cinema black behind WS_CLIPCHILDREN video_hwnd so the desktop
                 // can never flash through during resizes or episode transitions, while keeping
                 // the separate overlay viewport 100% alpha-transparent.
@@ -7471,9 +7679,22 @@ impl eframe::App for NervCinemaApp {
                     None => (false, 0, 0),
                 };
                 let from_cache = self.home_bundle.as_ref().is_some_and(|b| b.from_cache);
+                let active_nav = match &active_route {
+                    AppRoute::Home => TopbarNavTab::Home,
+                    AppRoute::Library { .. } | AppRoute::Search { .. } => TopbarNavTab::Libraries,
+                    AppRoute::Federated => TopbarNavTab::Federated,
+                    AppRoute::Favorites { .. } => TopbarNavTab::Favorites,
+                    AppRoute::Unplayed { .. } => TopbarNavTab::Unplayed,
+                    AppRoute::Detail { .. }
+                    | AppRoute::Person { .. }
+                    | AppRoute::Settings
+                    | AppRoute::AddServer => TopbarNavTab::None,
+                };
                 let tb_state = TopbarState {
                     can_go_back: can_back,
-                    show_sidebar_toggle: ctx.content_rect().width() < SIDEBAR_DESKTOP_BREAKPOINT,
+                    show_sidebar_toggle: true,
+                    active_nav,
+                    has_any_server: !self.servers.is_empty(),
                     active_server_name: active_srv.map(|s| s.name.clone()),
                     active_server_host: active_srv.map(|s| s.url.clone()),
                     active_ping_ms: self.active_ping_ms,
@@ -7671,6 +7892,51 @@ impl NervCinemaApp {
             TopbarAction::Back => {
                 self.topbar_utility_open = false;
                 self.go_back();
+            }
+            TopbarAction::NavigateHome => {
+                self.topbar_utility_open = false;
+                self.topbar_route_switch.open = false;
+                self.replace_root_route(AppRoute::Home);
+            }
+            TopbarAction::NavigateLibraries => {
+                self.topbar_utility_open = false;
+                self.topbar_route_switch.open = false;
+                if let Some(sid) = self.active_server_id.clone() {
+                    self.open_library(
+                        &sid,
+                        None,
+                        common::all_libraries(self.lang).to_string(),
+                        false,
+                        None,
+                    );
+                }
+            }
+            TopbarAction::NavigateFederated => {
+                self.topbar_utility_open = false;
+                self.topbar_route_switch.open = false;
+                if !self.servers.is_empty() {
+                    self.open_federated();
+                }
+            }
+            TopbarAction::NavigateFavorites => {
+                self.topbar_utility_open = false;
+                self.topbar_route_switch.open = false;
+                if let Some(sid) = self.active_server_id.clone() {
+                    self.open_library(
+                        &sid,
+                        None,
+                        tr(self.lang, "我的收藏", "Favorites").to_string(),
+                        true,
+                        None,
+                    );
+                }
+            }
+            TopbarAction::NavigateUnplayed => {
+                self.topbar_utility_open = false;
+                self.topbar_route_switch.open = false;
+                if let Some(sid) = self.active_server_id.clone() {
+                    self.open_unplayed(&sid);
+                }
             }
             TopbarAction::ToggleSidebarDrawer => {
                 self.topbar_utility_open = false;
@@ -8270,5 +8536,33 @@ mod tests {
         assert_eq!(add_page.editing_id, None);
         assert_eq!(add_page.name, "New Server");
         assert_eq!(add_page.url, "http://127.0.0.1:8096");
+    }
+
+    #[test]
+    fn transparency_only_gates_external_mpv_fallback() {
+        assert!(!should_force_popout_for_transparency(false, true, false));
+        assert!(!should_force_popout_for_transparency(false, false, true));
+        assert!(should_force_popout_for_transparency(false, false, false));
+        assert!(!should_force_popout_for_transparency(true, false, false));
+    }
+
+    #[test]
+    fn clear_color_is_opaque_black_only_for_inprocess_libmpv_embedded() {
+        assert_eq!(
+            compute_clear_color(true, true, true, ThemeMode::Dark),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            compute_clear_color(true, true, false, ThemeMode::Dark),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        assert_ne!(
+            compute_clear_color(true, false, true, ThemeMode::Dark),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        assert_ne!(
+            compute_clear_color(false, true, true, ThemeMode::Dark),
+            [0.0, 0.0, 0.0, 1.0]
+        );
     }
 }

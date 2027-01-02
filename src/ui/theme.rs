@@ -57,94 +57,92 @@ pub mod spacing {
     pub const SECTION: f32 = 32.0;
 }
 
-/// CinePulse Emby typography scale helpers (`Noto Sans SC` Proportional + `Source Code Pro` Monospace).
+/// Apple macOS HIG-calibrated desktop typography scale (`Regular` / `Medium` / `Bold` + `Monospace`).
+/// Keeps cinema Hero display titles dramatic while keeping settings, lists, and forms crisp at 13pt desktop base.
 pub mod typography {
     use super::*;
+    use crate::ui::fonts;
 
     #[inline]
     pub fn display_lg_font(narrow: bool) -> FontId {
-        FontId::proportional(if narrow { 26.0 } else { 34.0 })
+        fonts::bold_font(if narrow { 24.0 } else { 32.0 })
     }
 
     #[inline]
     pub fn headline_lg_font() -> FontId {
-        FontId::proportional(22.0)
+        fonts::bold_font(21.0)
     }
 
     #[inline]
     pub fn headline_md_font() -> FontId {
-        FontId::proportional(17.5)
+        fonts::medium_font(15.0)
     }
 
     #[inline]
     pub fn title_md_font() -> FontId {
-        FontId::proportional(14.5)
+        fonts::medium_font(13.0)
     }
 
     #[inline]
     pub fn body_md_font() -> FontId {
-        FontId::proportional(13.5)
+        FontId::proportional(12.5)
     }
 
     #[inline]
     pub fn body_sm_font() -> FontId {
-        FontId::proportional(12.0)
+        FontId::proportional(11.5)
     }
 
     #[inline]
     pub fn label_lg_font() -> FontId {
-        FontId::proportional(13.5)
+        fonts::medium_font(12.5)
     }
 
     #[inline]
     pub fn label_sm_font() -> FontId {
-        FontId::new(11.5, FontFamily::Monospace)
+        FontId::new(11.0, FontFamily::Monospace)
     }
 
     #[inline]
     pub fn display_lg(text: impl Into<String>, narrow: bool, color: Color32) -> RichText {
         RichText::new(text)
-            .size(if narrow { 26.0 } else { 34.0 })
-            .strong()
+            .font(display_lg_font(narrow))
             .color(color)
     }
 
     #[inline]
     pub fn headline_lg(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(22.0).strong().color(color)
+        RichText::new(text).font(headline_lg_font()).color(color)
     }
 
     #[inline]
     pub fn headline_md(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(17.5).strong().color(color)
+        RichText::new(text).font(headline_md_font()).color(color)
     }
 
     #[inline]
     pub fn title_md(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(14.5).strong().color(color)
+        RichText::new(text).font(title_md_font()).color(color)
     }
 
     #[inline]
     pub fn body_md(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(13.5).color(color)
+        RichText::new(text).font(body_md_font()).color(color)
     }
 
     #[inline]
     pub fn body_sm(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(12.0).color(color)
+        RichText::new(text).font(body_sm_font()).color(color)
     }
 
     #[inline]
     pub fn label_lg(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text).size(13.5).strong().color(color)
+        RichText::new(text).font(label_lg_font()).color(color)
     }
 
     #[inline]
     pub fn label_sm(text: impl Into<String>, color: Color32) -> RichText {
-        RichText::new(text)
-            .font(FontId::new(11.5, FontFamily::Monospace))
-            .strong()
-            .color(color)
+        RichText::new(text).font(label_sm_font()).color(color)
     }
 }
 
@@ -185,6 +183,18 @@ pub struct ThemeTokens {
     pub primary_hover: Color32,
     pub on_primary: Color32,
     pub secondary: Color32,
+    /// Warm gold reserved strictly for 5-star ratings (`★★★★★`).
+    pub star_gold: Color32,
+    /// Theme-aware Hero scrim & frosted-glass circle tokens (Dark Obsidian vs Light Apple Silver-White).
+    pub hero_scrim_base: Color32,
+    pub hero_fg_primary: Color32,
+    pub hero_fg_muted: Color32,
+    pub hero_genre_fill: Color32,
+    pub hero_genre_border: Color32,
+    pub hero_circle_glass_fill: Color32,
+    pub hero_circle_glass_hover: Color32,
+    pub hero_circle_glass_border: Color32,
+    pub hero_circle_glass_fg: Color32,
     /// Status colors — reserved strictly for status dots, telemetry, and destructive actions.
     pub success: Color32,
     pub warn: Color32,
@@ -240,6 +250,16 @@ impl ThemeTokens {
                 primary_hover: Color32::from_rgb(255, 255, 255),  // #FFFFFF
                 on_primary: Color32::from_rgb(10, 10, 12),        // #0A0A0C
                 secondary: Color32::from_rgb(212, 212, 216),      // #D4D4D8 Neutral Silver
+                star_gold: Color32::from_rgb(245, 158, 11),       // #F59E0B Warm Gold (5-star ratings only)
+                hero_scrim_base: Color32::from_rgb(10, 10, 12),   // #0A0A0C Dark Hero Vignette
+                hero_fg_primary: Color32::from_rgb(245, 245, 247), // #F5F5F7
+                hero_fg_muted: Color32::from_rgb(212, 212, 216),  // #D4D4D8
+                hero_genre_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                hero_genre_border: Color32::from_rgba_unmultiplied(255, 255, 255, 56),
+                hero_circle_glass_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                hero_circle_glass_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 58),
+                hero_circle_glass_border: Color32::from_rgba_unmultiplied(255, 255, 255, 72),
+                hero_circle_glass_fg: Color32::from_rgb(245, 245, 247),
                 success: Color32::from_rgb(228, 228, 231),        // #E4E4E7 Monochrome Ready
                 warn: Color32::from_rgb(161, 161, 170),           // #A1A1AA Monochrome Neutral Warn
                 danger: Color32::from_rgb(217, 83, 79),           // #D9534F Restrained Destructive
@@ -289,6 +309,16 @@ impl ThemeTokens {
                 primary_hover: Color32::from_rgb(0, 0, 0),        // #000000
                 on_primary: Color32::from_rgb(255, 255, 255),     // #FFFFFF
                 secondary: Color32::from_rgb(72, 72, 78),         // #48484E Neutral Charcoal
+                star_gold: Color32::from_rgb(217, 119, 6),        // #D97706 Warm Gold (5-star ratings only)
+                hero_scrim_base: Color32::from_rgb(245, 245, 247), // #F5F5F7 Apple Silver-White Mist
+                hero_fg_primary: Color32::from_rgb(29, 29, 31),   // #1D1D1F
+                hero_fg_muted: Color32::from_rgb(72, 72, 78),     // #48484E
+                hero_genre_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 176),
+                hero_genre_border: Color32::from_rgba_unmultiplied(29, 29, 31, 64),
+                hero_circle_glass_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 204),
+                hero_circle_glass_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+                hero_circle_glass_border: Color32::from_rgba_unmultiplied(29, 29, 31, 36),
+                hero_circle_glass_fg: Color32::from_rgb(29, 29, 31),
                 success: Color32::from_rgb(39, 39, 42),           // #27272A Monochrome Ready
                 warn: Color32::from_rgb(82, 82, 91),              // #52525B Monochrome Neutral Warn
                 danger: Color32::from_rgb(201, 74, 74),           // #C94A4A Restrained Destructive
@@ -303,6 +333,103 @@ impl ThemeTokens {
                 tile_purple: Color32::from_rgb(255, 255, 255),    // #FFFFFF Monochrome Tonal Step 5
             },
         }
+    }
+
+    /// Paint theme-aware left & bottom hero vignette scrims (`#0A0A0C` in Dark,
+    /// Apple silver-white `#F5F5F7` in Light) while keeping right-side key art unobstructed.
+    /// `left_coverage` is the horizontal fraction (`0.35..=0.85`, typically `0.52..=0.62`)
+    /// where the horizontal vignette fades to transparent.
+    pub fn paint_hero_vignette_scrim(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        left_coverage: f32,
+    ) {
+        if !rect.is_positive() {
+            return;
+        }
+        let base = self.hero_scrim_base;
+        let (left_a, mid_a, bottom_a) = if self.mode.is_dark() {
+            (232u8, 120u8, 236u8)
+        } else {
+            (240u8, 175u8, 244u8)
+        };
+        let cov = left_coverage.clamp(0.35, 0.85);
+        let mid_x = rect.min.x + rect.width() * (cov * 0.55);
+        let end_x = rect.min.x + rect.width() * cov;
+
+        let c_left = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), left_a);
+        let c_mid = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), mid_a);
+        let c_bottom = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bottom_a);
+        let c_clear = Color32::TRANSPARENT;
+
+        // Horizontal left-to-right vignette (0 -> mid_x -> end_x)
+        let mut horiz = egui::epaint::Mesh::default();
+        horiz.colored_vertex(egui::pos2(rect.min.x, rect.min.y), c_left);
+        horiz.colored_vertex(egui::pos2(mid_x, rect.min.y), c_mid);
+        horiz.colored_vertex(egui::pos2(end_x, rect.min.y), c_clear);
+        horiz.colored_vertex(egui::pos2(rect.min.x, rect.max.y), c_left);
+        horiz.colored_vertex(egui::pos2(mid_x, rect.max.y), c_mid);
+        horiz.colored_vertex(egui::pos2(end_x, rect.max.y), c_clear);
+        horiz.add_triangle(0, 1, 4);
+        horiz.add_triangle(0, 4, 3);
+        horiz.add_triangle(1, 2, 5);
+        horiz.add_triangle(1, 5, 4);
+        painter.add(egui::epaint::Shape::mesh(horiz));
+
+        // Bottom edge dissolve into tokens.canvas
+        let bottom_h = (rect.height() * 0.44).clamp(90.0, 220.0).min(rect.height());
+        let bot_top_y = (rect.max.y - bottom_h).max(rect.min.y);
+        let mut bot = egui::epaint::Mesh::default();
+        bot.colored_vertex(egui::pos2(rect.min.x, bot_top_y), c_clear);
+        bot.colored_vertex(egui::pos2(rect.max.x, bot_top_y), c_clear);
+        bot.colored_vertex(egui::pos2(rect.max.x, rect.max.y), c_bottom);
+        bot.colored_vertex(egui::pos2(rect.min.x, rect.max.y), c_bottom);
+        bot.add_triangle(0, 1, 2);
+        bot.add_triangle(0, 2, 3);
+        painter.add(egui::epaint::Shape::mesh(bot));
+    }
+
+    /// Paint a top-edge scrim (`y=0..72px`) in Apple silver-white Light mode (`#F5F5F7` alpha `215 -> 0`)
+    /// so `#1D1D1F` transparent-topbar nav links & icons keep >= 4.5:1 contrast over bright backdrops.
+    /// No-op in Dark mode.
+    pub fn paint_light_topbar_scrim(&self, painter: &egui::Painter, hero_rect: egui::Rect) {
+        if self.mode.is_dark() || !hero_rect.is_positive() {
+            return;
+        }
+        let h = 72.0_f32.min(hero_rect.height());
+        let base = self.hero_scrim_base;
+        let top_c = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 215);
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.colored_vertex(hero_rect.left_top(), top_c);
+        mesh.colored_vertex(hero_rect.right_top(), top_c);
+        mesh.colored_vertex(egui::pos2(hero_rect.max.x, hero_rect.min.y + h), Color32::TRANSPARENT);
+        mesh.colored_vertex(egui::pos2(hero_rect.min.x, hero_rect.min.y + h), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::epaint::Shape::mesh(mesh));
+    }
+
+    /// Paint a theme-aware top-edge scrim (`y=0..72px`) for transparent Topbar legibility in both modes.
+    pub fn paint_hero_topbar_scrim(&self, painter: &egui::Painter, hero_rect: egui::Rect) {
+        if !hero_rect.is_positive() {
+            return;
+        }
+        if !self.mode.is_dark() {
+            self.paint_light_topbar_scrim(painter, hero_rect);
+            return;
+        }
+        let h = 72.0_f32.min(hero_rect.height());
+        let base = self.hero_scrim_base;
+        let top_c = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 145);
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.colored_vertex(hero_rect.left_top(), top_c);
+        mesh.colored_vertex(hero_rect.right_top(), top_c);
+        mesh.colored_vertex(egui::pos2(hero_rect.max.x, hero_rect.min.y + h), Color32::TRANSPARENT);
+        mesh.colored_vertex(egui::pos2(hero_rect.min.x, hero_rect.min.y + h), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::epaint::Shape::mesh(mesh));
     }
 }
 
@@ -383,6 +510,26 @@ pub fn apply_egui_style(ctx: &Context, mode: ThemeMode) {
     visuals.widgets.open.corner_radius = r_default;
 
     style.visuals = visuals;
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::proportional(11.0),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::proportional(12.5),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::proportional(12.5),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(11.5, FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        crate::ui::fonts::bold_font(18.0),
+    );
     style.spacing.item_spacing = egui::vec2(spacing::GUTTER_SM, 6.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(16);
@@ -548,15 +695,79 @@ mod tests {
         assert_eq!(spacing::PAGE_MARGIN, 28.0);
         assert_eq!(spacing::SECTION, 32.0);
 
-        assert_eq!(typography::display_lg_font(false).size, 34.0);
-        assert_eq!(typography::display_lg_font(true).size, 26.0);
-        assert_eq!(typography::headline_lg_font().size, 22.0);
-        assert_eq!(typography::headline_md_font().size, 17.5);
-        assert_eq!(typography::title_md_font().size, 14.5);
-        assert_eq!(typography::body_md_font().size, 13.5);
-        assert_eq!(typography::body_sm_font().size, 12.0);
-        assert_eq!(typography::label_lg_font().size, 13.5);
-        assert_eq!(typography::label_sm_font().size, 11.5);
+        assert_eq!(typography::display_lg_font(false).size, 32.0);
+        assert_eq!(typography::display_lg_font(true).size, 24.0);
+        assert_eq!(typography::headline_lg_font().size, 21.0);
+        assert_eq!(typography::headline_md_font().size, 15.0);
+        assert_eq!(typography::title_md_font().size, 13.0);
+        assert_eq!(typography::body_md_font().size, 12.5);
+        assert_eq!(typography::body_sm_font().size, 11.5);
+        assert_eq!(typography::label_lg_font().size, 12.5);
+        assert_eq!(typography::label_sm_font().size, 11.0);
         assert_eq!(typography::label_sm_font().family, FontFamily::Monospace);
+    }
+
+    #[test]
+    fn star_gold_and_hero_scrim_tokens_match_slothui_spec() {
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        assert_eq!(dark.star_gold, Color32::from_rgb(245, 158, 11));
+        assert_eq!(dark.hero_scrim_base, Color32::from_rgb(10, 10, 12));
+        assert_eq!(dark.hero_fg_primary, Color32::from_rgb(245, 245, 247));
+        assert_eq!(dark.hero_fg_muted, Color32::from_rgb(212, 212, 216));
+        assert_eq!(dark.hero_genre_border, Color32::from_rgba_unmultiplied(255, 255, 255, 56));
+        assert_eq!(dark.hero_circle_glass_fill, Color32::from_rgba_unmultiplied(255, 255, 255, 34));
+        assert_eq!(dark.hero_circle_glass_hover, Color32::from_rgba_unmultiplied(255, 255, 255, 58));
+        assert_eq!(dark.hero_circle_glass_border, Color32::from_rgba_unmultiplied(255, 255, 255, 72));
+        assert_eq!(dark.hero_circle_glass_fg, Color32::from_rgb(245, 245, 247));
+
+        let light = ThemeTokens::for_mode(ThemeMode::Light);
+        assert_eq!(light.star_gold, Color32::from_rgb(217, 119, 6));
+        assert_eq!(light.hero_scrim_base, Color32::from_rgb(245, 245, 247));
+        assert_eq!(light.hero_fg_primary, Color32::from_rgb(29, 29, 31));
+        assert_eq!(light.hero_fg_muted, Color32::from_rgb(72, 72, 78));
+        assert_eq!(light.hero_genre_fill, Color32::from_rgba_unmultiplied(255, 255, 255, 176));
+        assert_eq!(light.hero_genre_border, Color32::from_rgba_unmultiplied(29, 29, 31, 64));
+        assert_eq!(light.hero_circle_glass_fill, Color32::from_rgba_unmultiplied(255, 255, 255, 204));
+        assert_eq!(light.hero_circle_glass_hover, Color32::from_rgba_unmultiplied(255, 255, 255, 236));
+        assert_eq!(light.hero_circle_glass_border, Color32::from_rgba_unmultiplied(29, 29, 31, 36));
+        assert_eq!(light.hero_circle_glass_fg, Color32::from_rgb(29, 29, 31));
+
+        for t in [&dark, &light] {
+            assert!(
+                contrast_ratio(t.hero_fg_primary, t.hero_scrim_base) >= 10.0,
+                "{:?} hero primary ink vs scrim base must exceed 10:1",
+                t.mode
+            );
+            assert!(
+                contrast_ratio(t.hero_fg_muted, t.hero_scrim_base) >= 4.5,
+                "{:?} hero muted ink vs scrim base must meet 4.5:1",
+                t.mode
+            );
+        }
+
+        // Verify scrim helper meshes preserve premultiplied Color32 invariants
+        let ctx = Context::default();
+        for t in [&dark, &light] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 440.0));
+                    t.paint_hero_vignette_scrim(ui.painter(), r, 0.62);
+                    t.paint_light_topbar_scrim(ui.painter(), r);
+                },
+            );
+            out.textures_delta.clear();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Mesh(m) = &cs.shape {
+                    for v in &m.vertices {
+                        let c = v.color;
+                        assert!(c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a());
+                    }
+                }
+            }
+        }
     }
 }

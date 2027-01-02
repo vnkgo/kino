@@ -108,8 +108,8 @@ fn paint_person_avatar(
 fn build_person_meta_line(person: &Value) -> Option<String> {
     let mut parts = Vec::new();
     let birth = item_str(person, "PremiereDate");
-    if birth.len() >= 10 {
-        parts.push(birth[..10].to_string());
+    if let Some(ymd) = birth.get(..10) {
+        parts.push(ymd.to_string());
     }
     if let Some(locs) = person.get("ProductionLocations").and_then(|v| v.as_array()) {
         for loc in locs {

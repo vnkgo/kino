@@ -859,7 +859,9 @@ fn probe_topbar_5digit_latency_960px_long_name_zh_and_en() {
     use kino_lib::ui::fonts::install_fonts;
     use kino_lib::ui::i18n::UiLang;
     use kino_lib::ui::theme::{ThemeMode, ThemeTokens};
-    use kino_lib::ui::topbar::{render_topbar, TopbarState, TOPBAR_EXPANDED_HEIGHT};
+    use kino_lib::ui::topbar::{
+        render_topbar, TopbarNavTab, TopbarState, TOPBAR_EXPANDED_HEIGHT,
+    };
 
     let ctx = egui::Context::default();
     install_fonts(&ctx);
@@ -877,6 +879,9 @@ fn probe_topbar_5digit_latency_960px_long_name_zh_and_en() {
                 );
                 let state = TopbarState {
                     can_go_back: can_back,
+                    show_sidebar_toggle: true,
+                    active_nav: TopbarNavTab::Home,
+                    has_any_server: true,
                     active_server_name: Some(long_name.clone()),
                     active_server_host: Some(long_host.clone()),
                     active_ping_ms: Some(12345),
@@ -923,7 +928,7 @@ fn probe_topbar_5digit_latency_960px_long_name_zh_and_en() {
                     "lang segments escaped 52px topbar"
                 );
 
-                // Verify compact right cluster: DOTS_THREE (32x32) -> [ 中 | EN ] (72x32) -> Theme (54x28) -> Window Capsule (128x32)
+                // Verify compact right cluster: Search (32x32) -> DOTS_THREE (32x32) -> [ 中 | EN ] (72x32) -> Theme (54x28) -> Window Capsule (128x32)
                 let win_capsule = rects
                     .iter()
                     .find(|(r, _, _)| (r.width() - 128.0).abs() < 0.5 && (r.height() - 32.0).abs() < 0.5)
@@ -949,7 +954,21 @@ fn probe_topbar_5digit_latency_960px_long_name_zh_and_en() {
                     })
                     .map(|(r, ..)| *r)
                     .expect("DOTS_THREE utility circle button rendered left of lang capsule");
+                let search_btn = rects
+                    .iter()
+                    .find(|(r, _, _)| {
+                        (r.width() - 32.0).abs() < 0.5
+                            && (r.height() - 32.0).abs() < 0.5
+                            && r.max.x <= util_btn.min.x
+                            && r.min.x >= util_btn.min.x - 45.0
+                    })
+                    .map(|(r, ..)| *r)
+                    .expect("search frosted-glass circle button rendered left of utility button");
 
+                assert!(
+                    search_btn.max.x + 5.0 <= util_btn.min.x,
+                    "search button ({search_btn:?}) collided with utility button ({util_btn:?})"
+                );
                 assert!(
                     util_btn.max.x + 5.0 <= lang_capsule.min.x,
                     "utility button ({util_btn:?}) collided with lang capsule ({lang_capsule:?})"
@@ -967,32 +986,41 @@ fn probe_topbar_5digit_latency_960px_long_name_zh_and_en() {
                     "window capsule ({win_capsule:?}) overflowed canvas right edge ({canvas_rect:?})"
                 );
 
-                // Search pill rect & hint text must stay strictly left of the utility button (zero collision at 960px in Zh & En)
-                let search_pill = rects
-                    .iter()
-                    .find(|(r, _, _)| {
-                        (r.height() - 32.0).abs() < 0.5
-                            && r.width() > 140.0
-                            && r.min.x > canvas_rect.min.x + 150.0
-                            && r.max.x < util_btn.min.x
-                    })
-                    .map(|(r, ..)| *r)
-                    .expect("frosted search pill rect rendered left of utility button");
-                assert!(
-                    search_pill.max.x + 7.5 <= util_btn.min.x,
-                    "search pill ({search_pill:?}) collided with DOTS_THREE utility button ({util_btn:?}) at win_w={win_w}"
-                );
-                let search_txt_rect = texts
-                    .iter()
-                    .find(|(_, t, _, _)| {
-                        t.contains("搜电影") || t.contains("搜索") || t.contains("Search movies")
-                    })
-                    .map(|(r, ..)| *r)
-                    .expect("search pill hint text rendered");
-                assert!(
-                    search_txt_rect.max.x <= search_pill.max.x && search_pill.max.x < util_btn.min.x,
-                    "search hint ({search_txt_rect:?}) overflowed search pill ({search_pill:?}) or hit utility ({util_btn:?})"
-                );
+                // Frameless text nav items must render in order and stay strictly left of search_btn
+                let expected_nav: [&str; 5] = match lang {
+                    UiLang::Zh => ["首页", "媒体库", "跨服", "收藏", "未看"],
+                    UiLang::En => ["Home", "Libraries", "Federated", "Favorites", "Unplayed"],
+                };
+                let left_bound_x = if canvas_rect.width() < 1080.0 {
+                    // Compact 32x32 route badge shows initial "超"
+                    let init_r = texts
+                        .iter()
+                        .find(|(_, t, _, _)| t == "超")
+                        .map(|(r, ..)| *r)
+                        .expect("compact route badge initial '超' rendered at <1080px");
+                    init_r.max.x
+                } else {
+                    canvas_rect.min.x + 18.0 + 32.0 * 2.0 + 8.0 * 2.0 + 135.0
+                };
+                let mut prev_nav_max_x = left_bound_x;
+                for nav_lbl in expected_nav {
+                    let nav_r = texts
+                        .iter()
+                        .find(|(_, t, _, _)| t == nav_lbl)
+                        .map(|(r, ..)| *r)
+                        .unwrap_or_else(|| {
+                            panic!("frameless nav item '{nav_lbl}' missing at win_w={win_w} ({lang:?})")
+                        });
+                    assert!(
+                        nav_r.min.x > prev_nav_max_x,
+                        "nav item '{nav_lbl}' ({nav_r:?}) overlapped prior element (max.x={prev_nav_max_x}) at win_w={win_w}"
+                    );
+                    assert!(
+                        nav_r.max.x + 7.5 <= search_btn.min.x,
+                        "nav item '{nav_lbl}' ({nav_r:?}) collided with search circle ({search_btn:?}) at win_w={win_w}"
+                    );
+                    prev_nav_max_x = nav_r.max.x;
+                }
 
                 // Persistent topbar must NOT show raw host or telemetry pill when popover is closed
                 let expected_ping = match lang {
@@ -1305,23 +1333,25 @@ fn probe_sidebar_12_servers_collapsed_ring_and_expanded_hit_priority_scroll() {
         "clicking `...` button must open srv-01 menu"
     );
 
-    // 3. Narrow < 1024px (960x620): Pinned auto-collapses to 60px rail (no main canvas overlap)
-    // and opens 240px overlay drawer when drawer_open == true without reflowing CentralPanel.
+    // 3. Narrow (960x620): Default Hover mode with pointer outside drawer keeps 60px rail
+    // (no main canvas overlap, CentralPanel stays at x=60) and opens 240px overlay drawer when drawer_open == true without reflowing CentralPanel.
     let mut narrow_state = SidebarState {
-        mode: SidebarMode::Pinned,
+        mode: SidebarMode::Hover,
         libs_open: false,
         hovered_server_menu_id: None,
         drawer_open: false,
     };
     let mut canvas_x_closed = 0.0_f32;
     let mut out_narrow_closed = None;
-    for step in 0..4 {
+    let away_pos = egui::pos2(520.0, 300.0);
+    for step in 0..5 {
         let raw_narrow = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 egui::vec2(960.0, 620.0),
             )),
             time: Some(1.5 + step as f64 * 0.1),
+            events: vec![egui::Event::PointerMoved(away_pos)],
             ..Default::default()
         };
         let mut o = ctx.run_ui(raw_narrow, |ui| {
@@ -1337,18 +1367,18 @@ fn probe_sidebar_12_servers_collapsed_ring_and_expanded_hit_priority_scroll() {
     }
     assert!(
         (canvas_x_closed - SIDEBAR_RAIL_WIDTH).abs() < 1.0,
-        "narrow 960px Pinned must auto-collapse to 60px rail: canvas_x={canvas_x_closed}"
+        "narrow 960px Hover must keep 60px rail: canvas_x={canvas_x_closed}"
     );
     let texts_narrow_closed = collect_text_shapes(&out_narrow_closed.unwrap().shapes);
     assert!(
         !texts_narrow_closed.iter().any(|(_, t, _, _)| t == "Server-01"),
-        "Server-01 expanded label must NOT render over main canvas when narrow drawer is closed"
+        "Server-01 expanded label must NOT render over main canvas when drawer is closed"
     );
 
     narrow_state.drawer_open = true;
     let mut canvas_x_open = 0.0_f32;
     let mut out_drawer_opt = None;
-    for step in 0..4 {
+    for step in 0..6 {
         let raw_drawer = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -1638,85 +1668,151 @@ fn probe_detail_view_narrow_light_and_960px_min_width_preplay_visible() {
         (960.0_f32, "min_window_960px"),
         (990.0_f32, "mid_window_990px"),
     ] {
+        // 1. Collapsed by default: right-side hero stays unobstructed, compact capsule summary visible
+        let mut collapsed_state = DetailViewState {
+            server_id: "srv-1".into(),
+            item_id: "ep-1".into(),
+            item: Some(sample_item.clone()),
+            preplay_expanded: false,
+            ..Default::default()
+        };
+        let mut out_collapsed = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(win_w, 960.0),
+                )),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::left("test_rail")
+                    .exact_size(60.0)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(light.canvas))
+                    .show(ui, |ui| {
+                        let _ = render_detail_view(
+                            ui,
+                            &light,
+                            UiLang::Zh,
+                            &mut collapsed_state,
+                            "off",
+                            false,
+                            &mut textures,
+                            rt.handle(),
+                            &bus,
+                            &store,
+                            &image_cache,
+                            None,
+                        );
+                    });
+            },
+        );
+        out_collapsed.textures_delta.clear();
+        let texts_collapsed = collect_text_shapes(&out_collapsed.shapes);
+        assert!(
+            !texts_collapsed.iter().any(|(_, t, _, _)| t == "片源版本"),
+            "[{label}] collapsed pre-play state must not render expanded '片源版本' selector over hero"
+        );
+        let expected_cap = if win_w < 960.0 {
+            "片源与字幕: 1080p · Japanese · 自动字幕"
+        } else {
+            "1080p · Japanese · 自动字幕"
+        };
+        assert!(
+            texts_collapsed
+                .iter()
+                .any(|(_, t, _, _)| t == expected_cap),
+            "[{label}] collapsed DetailView missing compact capsule '{expected_cap}'"
+        );
+
+        // 2. Expanded pre-play selector (inline bar <900px, Order::Foreground glass overlay >=900px)
         let mut detail_state = DetailViewState {
             server_id: "srv-1".into(),
             item_id: "ep-1".into(),
             item: Some(sample_item.clone()),
+            preplay_expanded: true,
             ..Default::default()
         };
-        let raw_det = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(win_w, 960.0),
-            )),
-            ..Default::default()
-        };
-        let mut out_det = ctx.run_ui(raw_det, |ui| {
-            // Simulate 60px collapsed sidebar rail + Frame::NONE CentralPanel matching src/app.rs
-            egui::Panel::left("test_rail")
-                .exact_size(60.0)
-                .frame(egui::Frame::NONE)
-                .show(ui, |_| {});
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(light.canvas))
-                .show(ui, |ui| {
-                let _ = render_detail_view(
-                    ui,
-                    &light,
-                    UiLang::Zh,
-                    &mut detail_state,
-                    "off",
-                    false,
-                    &mut textures,
-                    rt.handle(),
-                    &bus,
-                    &store,
-                    &image_cache,
-                    None,
-                );
-            });
-        });
-        out_det.textures_delta.clear();
+        let mut out_det_opt = None;
+        for step in 0..2 {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(win_w, 960.0),
+                    )),
+                    time: Some(0.1 + step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::left("test_rail")
+                        .exact_size(60.0)
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |_| {});
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(light.canvas))
+                        .show(ui, |ui| {
+                            let _ = render_detail_view(
+                                ui,
+                                &light,
+                                UiLang::Zh,
+                                &mut detail_state,
+                                "off",
+                                false,
+                                &mut textures,
+                                rt.handle(),
+                                &bus,
+                                &store,
+                                &image_cache,
+                                None,
+                            );
+                        });
+                },
+            );
+            o.textures_delta.clear();
+            out_det_opt = Some(o);
+        }
+        let out_det = out_det_opt.unwrap();
 
         let texts = collect_text_shapes(&out_det.shapes);
-        for req_label in ["片源版本", "音轨", "主字幕", "次字幕", "字幕搜索", "外部播放器", "Anime4K", "跳过标记"] {
+        for req_label in [
+            "片源版本",
+            "音轨",
+            "主字幕",
+            "次字幕",
+            "字幕搜索",
+            "外部播放器",
+            "Anime4K",
+            "跳过标记",
+        ] {
             assert!(
                 texts.iter().any(|(_, t, _, _)| t == req_label),
-                "[{label}] DetailView missing pre-play control '{req_label}'"
+                "[{label}] expanded DetailView missing pre-play control '{req_label}'"
             );
         }
-        if win_w < 900.0 {
-            let ver_color = texts
-                .iter()
-                .find(|(_, t, _, _)| t == "片源版本")
-                .map(|(_, _, c, _)| *c)
-                .unwrap();
-            assert_eq!(
-                ver_color, light.muted,
-                "narrow <900px Light mode label must use dark-on-light tokens.muted for readability"
-            );
-        } else {
-            let ver_color = texts
-                .iter()
-                .find(|(_, t, _, _)| t == "片源版本")
-                .map(|(_, _, c, _)| *c)
-                .unwrap();
-            assert_eq!(
-                ver_color,
-                egui::Color32::from_rgb(161, 161, 170),
-                "[{label}] >=900px Light mode hero label '片源版本' must use monochrome dark-glass muted rgb(161,161,170)"
-            );
-            let sub_btn_color = texts
-                .iter()
-                .find(|(_, t, _, _)| t == "字幕搜索")
-                .map(|(_, _, c, _)| *c)
-                .unwrap();
-            assert_eq!(
-                sub_btn_color,
-                egui::Color32::from_rgb(245, 245, 247),
-                "[{label}] >=900px Light mode hero pill '字幕搜索' must use monochrome crisp white rgb(245,245,247)"
-            );
-        }
+        // In Apple silver-white Light mode, both inline (<900px) and Order::Foreground glass overlay (>=900px)
+        // use dark-on-light Apple monochrome tokens (`light.muted` labels + `light.text` pill ink).
+        let ver_color = texts
+            .iter()
+            .find(|(_, t, _, _)| t == "片源版本")
+            .map(|(_, _, c, _)| *c)
+            .unwrap();
+        assert_eq!(
+            ver_color, light.muted,
+            "[{label}] Light mode pre-play label '片源版本' must use light.muted"
+        );
+        let sub_btn_color = texts
+            .iter()
+            .find(|(_, t, _, _)| t == "字幕搜索")
+            .map(|(_, _, c, _)| *c)
+            .unwrap();
+        assert_eq!(
+            sub_btn_color, light.text,
+            "[{label}] Light mode pre-play pill '字幕搜索' must use light.text"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2111,4 +2207,598 @@ fn probe_federated_alert_banner_bounds_and_redacted_tooltip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// =========================================================================
+// Gate 1 Milestone 3: Plan B (libmpv + Liquid Glass) & Plan A (Theater UI)
+// =========================================================================
+
+fn has_callback_shape(shape: &egui::epaint::Shape) -> bool {
+    match shape {
+        egui::epaint::Shape::Callback(_) => true,
+        egui::epaint::Shape::Vec(v) => v.iter().any(has_callback_shape),
+        _ => false,
+    }
+}
+
+#[test]
+fn probe_plan_b_libmpv_abi_discovery_env_bypass_and_liquid_glass_contracts() {
+    use kino_lib::core::libmpv_sys::{
+        find_libmpv_candidates, find_libmpv_candidates_with, has_libmpv_candidate,
+        is_external_mpv_forced, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_param,
+        LibmpvApi, MPV_CLIENT_API_MIN_MAJOR,
+    };
+    use kino_lib::core::mpv_engine::{MpvBackendKind, MpvEngine};
+    use kino_lib::ui::glass_blur::{
+        build_frosted_backdrop_shapes, DEFAULT_GLASS_NOISE, DEFAULT_GLASS_SATURATION,
+    };
+    use std::path::PathBuf;
+
+    // 1. 16-byte C ABI layouts for mpv_render_param / mpv_opengl_fbo / mpv_opengl_init_params
+    assert_eq!(std::mem::size_of::<mpv_render_param>(), 16);
+    assert_eq!(std::mem::size_of::<mpv_opengl_fbo>(), 16);
+    assert_eq!(std::mem::size_of::<mpv_opengl_init_params>(), 16);
+
+    // 2. 4-step DLL search order
+    let exe = PathBuf::from(r"C:\Apps\Kino");
+    let cwd = PathBuf::from(r"D:\Workspace");
+    let manifest = PathBuf::from(r"E:\Repo\kino");
+    let ordered = find_libmpv_candidates_with(Some(&exe), Some(&cwd), Some(&manifest));
+    assert_eq!(ordered[0], exe.join("libmpv-2.dll"));
+    assert_eq!(ordered[1], exe.join("mpv").join("libmpv-2.dll"));
+    assert_eq!(
+        ordered[2],
+        exe.join("resources").join("mpv").join("libmpv-2.dll")
+    );
+    assert_eq!(
+        ordered[3],
+        manifest.join("resources").join("mpv").join("libmpv-2.dll")
+    );
+    assert!(
+        find_libmpv_candidates()
+            .iter()
+            .any(|p| p.ends_with(PathBuf::from("resources").join("mpv").join("libmpv-2.dll"))),
+        "default candidate list must include resources/mpv/libmpv-2.dll"
+    );
+
+    // 3. Real bundled resources/mpv/libmpv-2.dll dynamic load & ABI check
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("mpv")
+        .join("libmpv-2.dll");
+    assert!(
+        bundled.is_file(),
+        "resources/mpv/libmpv-2.dll must exist for Gate 1"
+    );
+    let api = LibmpvApi::load_from_candidates(std::slice::from_ref(&bundled))
+        .expect("bundled resources/mpv/libmpv-2.dll must load via LoadLibraryW");
+    let api_ver = unsafe { (api.mpv_client_api_version)() };
+    assert!(
+        api_ver >= MPV_CLIENT_API_MIN_MAJOR,
+        "libmpv client API version too old: 0x{api_ver:x}"
+    );
+    drop(api);
+
+    // 4. KINO_FORCE_EXTERNAL_MPV=1 bypass / fallback + missing DLL error
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("KINO_FORCE_EXTERNAL_MPV");
+
+    std::env::remove_var("KINO_FORCE_EXTERNAL_MPV");
+    assert!(!is_external_mpv_forced());
+    assert!(has_libmpv_candidate());
+    assert!(MpvEngine::default().can_use_inprocess_libmpv());
+
+    std::env::set_var("KINO_FORCE_EXTERNAL_MPV", "1");
+    assert!(is_external_mpv_forced());
+    assert!(!has_libmpv_candidate());
+    let bypass_err = LibmpvApi::load()
+        .err()
+        .expect("KINO_FORCE_EXTERNAL_MPV=1 must block LibmpvApi::load()");
+    assert!(bypass_err.contains("KINO_FORCE_EXTERNAL_MPV"));
+    let engine = MpvEngine::default();
+    assert!(!engine.can_use_inprocess_libmpv());
+    assert_eq!(engine.backend_kind(), MpvBackendKind::ExternalMpv);
+
+    if let Some(p) = prev {
+        std::env::set_var("KINO_FORCE_EXTERNAL_MPV", p);
+    } else {
+        std::env::remove_var("KINO_FORCE_EXTERNAL_MPV");
+    }
+
+    let missing_err = LibmpvApi::load_from_candidates(&[PathBuf::from(
+        r"Z:\definitely_missing_dir\libmpv-2.dll",
+    )])
+    .err()
+    .expect("missing libmpv path must return Err");
+    assert!(missing_err.contains("libmpv-2.dll"));
+
+    // 5. Liquid Glass constants & COMPOSITE_FRAG_SRC noise/rim uniforms + callback emission
+    assert!(
+        (1.25..=1.35).contains(&DEFAULT_GLASS_SATURATION),
+        "DEFAULT_GLASS_SATURATION={DEFAULT_GLASS_SATURATION} out of [1.25, 1.35]"
+    );
+    assert!(
+        (0.012..=0.018).contains(&DEFAULT_GLASS_NOISE),
+        "DEFAULT_GLASS_NOISE={DEFAULT_GLASS_NOISE} out of [0.012, 0.018]"
+    );
+    let glass_src = include_str!("../src/ui/glass_blur.rs");
+    for needle in [
+        "uniform float u_saturation;",
+        "uniform float u_noise_strength;",
+        "uniform vec4 u_specular_rim;",
+        "if (cov > 0.0 && u_noise_strength > 0.0)",
+        "top_fade * u_specular_rim.a",
+        "0.22 * u_specular_rim.a",
+    ] {
+        assert!(
+            glass_src.contains(needle),
+            "glass_blur.rs COMPOSITE_FRAG_SRC missing '{needle}'"
+        );
+    }
+
+    let ctx = egui::Context::default();
+    let mut root_has_cb = false;
+    let mut fallback_has_cb = true;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(320.0, 180.0));
+            let cb_shapes = build_frosted_backdrop_shapes(
+                ui,
+                rect,
+                16.0,
+                egui::Color32::from_rgba_unmultiplied(16, 16, 20, 184),
+                24.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                DEFAULT_GLASS_SATURATION,
+                true,
+            );
+            root_has_cb = cb_shapes.iter().any(has_callback_shape);
+
+            let fb_shapes = build_frosted_backdrop_shapes(
+                ui,
+                rect,
+                16.0,
+                egui::Color32::from_rgba_unmultiplied(16, 16, 20, 244),
+                24.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                DEFAULT_GLASS_SATURATION,
+                false,
+            );
+            fallback_has_cb = fb_shapes.iter().any(has_callback_shape);
+        },
+    );
+    out.textures_delta.clear();
+    assert!(root_has_cb, "on_opaque_canvas=true must emit Liquid Glass PaintCallback");
+    assert!(!fallback_has_cb, "on_opaque_canvas=false must emit vector fallback only");
+}
+
+#[test]
+fn probe_plan_a_more_menu_clamping_esc_telemetry_isolation_and_topbar_widths() {
+    use kino_lib::core::event_bus::CoreEventBus;
+    use kino_lib::core::mpv_engine::MpvStateSnapshot;
+    use kino_lib::core::store::{PlayerSettings, PublicServerProfile};
+    use kino_lib::core::thumbnails::ThumbnailManager;
+    use kino_lib::ui::fonts::install_fonts;
+    use kino_lib::ui::i18n::UiLang;
+    use kino_lib::ui::texture_cache::TextureCache;
+    use kino_lib::ui::theater_player::{
+        handle_theater_hotkeys, render_theater_overlay, TheaterPlayerState, TheaterPopover,
+    };
+    use kino_lib::ui::theme::{ThemeMode, ThemeTokens};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("adv_plan_a_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bus = CoreEventBus::noop();
+    let thumbnails = Arc::new(ThumbnailManager::with_config_dir(dir.clone()));
+    let mut textures = TextureCache::default();
+    let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+
+    let server = PublicServerProfile {
+        id: "srv-uhd".into(),
+        name: "UHD 影院集群".into(),
+        url: "http://127.0.0.1:8096".into(),
+        backup_urls: vec![],
+        username: "viewer".into(),
+        user_id: "u-1".into(),
+        authenticated: true,
+        device_id: "dev-1".into(),
+        client_preset: "senplayer".into(),
+        client_name: "Kino".into(),
+        device_name: "PC".into(),
+        client_version: "1.0.1".into(),
+        user_agent: "Kino/1.0.1".into(),
+        proxy_url: String::new(),
+        allow_invalid_certs: false,
+        disable_transcoding: true,
+        server_version: "4.8.10".into(),
+        last_connected_at: 0,
+        last_watched_at: 0,
+    };
+
+    let base_mpv = MpvStateSnapshot {
+        running: true,
+        embedded: true,
+        pause: false,
+        time_pos: 42.0,
+        duration: 1800.0,
+        volume: 100.0,
+        speed: 1.0,
+        video_width: 1920,
+        video_height: 1080,
+        video_fps: 29.97,
+        video_codec: "H.265 / HEVC (High Efficiency Video Coding)".into(),
+        hwdec_current: "d3d11va".into(),
+        video_primaries: "bt.709".into(),
+        video_gamma: "bt.1886".into(),
+        audio_codec: "ac3".into(),
+        audio_channels: "5.1(side)".into(),
+        audio_bitrate: 640_000.0,
+        cache_duration: 60.0,
+        cache_speed: 321_536.0,
+        demuxer_cache_bytes: 22_020_096,
+        frame_drop_count: 0,
+        decoder_frame_drop_count: 0,
+        sub_delay: 0.0,
+        secondary_sub_delay: 0.0,
+        audio_delay: 0.0,
+        track_list: vec![
+            json!({ "id": 1, "type": "audio", "title": "English AC3", "lang": "eng", "codec": "ac3", "selected": true }),
+            json!({ "id": 1, "type": "sub", "title": "简繁特效", "lang": "chi", "codec": "ass", "selected": true }),
+            json!({ "id": 2, "type": "sub", "title": "English", "lang": "eng", "codec": "srt", "selected": false }),
+        ],
+        primary_sid: Some(1),
+        secondary_sid: Some(2),
+        secondary_sub_visibility: true,
+        ..Default::default()
+    };
+
+    // 1. MoreMenu clamping left of open episodes drawer + Escape dismissal
+    {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut settings = PlayerSettings::default();
+        let mut state = TheaterPlayerState {
+            active: true,
+            server_id: server.id.clone(),
+            item_id: "ep-1".into(),
+            title: "双城之战 · S02E05 - 荆棘与玫瑰".into(),
+            subtitle: server.name.clone(),
+            episodes_drawer_open: true,
+            active_popover: TheaterPopover::MoreMenu,
+            mpv_state: base_mpv.clone(),
+            server_ping_ms: Some(28),
+            episodes: vec![json!({ "Id": "ep-1", "Name": "Ep 1", "IndexNumber": 1, "UserData": {} })],
+            ..Default::default()
+        };
+
+        let mut last_shapes = Vec::new();
+        for step in 0..=6 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_theater_overlay(
+                        ui,
+                        &tokens,
+                        UiLang::Zh,
+                        &mut settings,
+                        Some(&server),
+                        &mut state,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &thumbnails,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        assert!(
+            last_shapes.iter().any(|cs| has_callback_shape(&cs.shape)),
+            "MoreMenu on ROOT must emit Liquid Glass callback"
+        );
+        let drawer_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("theater_episodes_drawer")))
+            .expect("episodes drawer rect");
+        let more_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("theater_more_menu_popover")))
+            .expect("MoreMenu popover rect");
+        assert!(
+            more_rect.max.x < drawer_rect.min.x,
+            "MoreMenu ({more_rect:?}) overlapped episodes drawer ({drawer_rect:?})"
+        );
+
+        let mut out_esc = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 720.0),
+                )),
+                time: Some(0.40),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_| {
+                let _ = handle_theater_hotkeys(&ctx, &mut state);
+            },
+        );
+        out_esc.textures_delta.clear();
+        assert_eq!(
+            state.active_popover,
+            TheaterPopover::None,
+            "Escape must dismiss TheaterPopover::MoreMenu"
+        );
+    }
+
+    // 2. Telemetry card & floating HUD: zero debug strings + strict CN/EN isolation + no phosphor in Monospace
+    let telemetry_cases: &[(UiLang, Option<i64>, &[&str], &[&str])] = &[
+        (
+            UiLang::Zh,
+            Some(2),
+            &[
+                "实时遥测",
+                "1920×1080 · HEVC · 29.97 fps",
+                "D3D11VA · BT.709 / BT.1886",
+                "AC3 5.1 · 640 kbps",
+                "主 #1 · 次 #2 (防重叠)",
+                "主 0.0s · 次 0.0s · 音 0.0s",
+                "原始画质 · BT.2446a · 100%",
+                "FPS 30.0",
+            ],
+            &["Live Telemetry", "HWDec", "Dual Sub", "Primary", "Secondary", "drops"],
+        ),
+        (
+            UiLang::Zh,
+            None,
+            &["主 #1 · 次 关", "314 KB/s · 60.0s (21 MB) · 0 丢帧"],
+            &["Live Telemetry", "Secondary Off", "0 drops"],
+        ),
+        (
+            UiLang::En,
+            Some(2),
+            &[
+                "Live Telemetry",
+                "1920×1080 · HEVC · 29.97 fps",
+                "D3D11VA · BT.709 / BT.1886",
+                "AC3 5.1 · 640 kbps",
+                "Primary #1 · Secondary #2 (Clean)",
+                "Pri 0.0s · Sec 0.0s · Aud 0.0s",
+                "Original · BT.2446a · 100%",
+                "Speed 314 KB/s",
+            ],
+            &["实时遥测", "硬解", "双字幕", "防重叠", "丢帧", "原始画质", "网速", "缓冲"],
+        ),
+        (
+            UiLang::En,
+            None,
+            &["Primary #1 · Secondary Off", "314 KB/s · 60.0s (21 MB) · 0 drops"],
+            &["实时遥测", "次 关", "丢帧"],
+        ),
+    ];
+
+    for (lang, sec_sid, required_strs, forbidden_lang_strs) in telemetry_cases {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut settings = PlayerSettings::default();
+        let mut mpv = base_mpv.clone();
+        mpv.secondary_sid = *sec_sid;
+        let mut state = TheaterPlayerState {
+            active: true,
+            server_id: server.id.clone(),
+            item_id: "ep-1".into(),
+            title: "Blade Runner 2049".into(),
+            show_stats: true,
+            mpv_state: mpv,
+            server_ping_ms: Some(42),
+            ..Default::default()
+        };
+
+        let mut shapes = Vec::new();
+        for step in 0..=3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_theater_overlay(
+                        ui,
+                        &tokens,
+                        *lang,
+                        &mut settings,
+                        Some(&server),
+                        &mut state,
+                        &mut textures,
+                        rt.handle(),
+                        &bus,
+                        &thumbnails,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+
+        let stats_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("theater_nerd_stats_panel")))
+            .expect("telemetry card rect");
+        let hud_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("theater_permanent_telemetry_hud")))
+            .expect("telemetry hud rect");
+
+        let telemetry_texts: Vec<String> = collect_text_shapes(&shapes)
+            .into_iter()
+            .filter(|(r, ..)| stats_rect.intersects(*r) || hud_rect.intersects(*r))
+            .map(|(_, t, ..)| t)
+            .collect();
+
+        for req in *required_strs {
+            assert!(
+                telemetry_texts.iter().any(|t| t.contains(req)),
+                "[{lang:?} sec={sec_sid:?}] missing expected telemetry text '{req}' in {telemetry_texts:?}"
+            );
+        }
+        for txt in &telemetry_texts {
+            for debug_noise in ["Some(", "None", "(strip)", "(side)", "Zoom", "High Efficiency"] {
+                assert!(
+                    !txt.contains(debug_noise),
+                    "[{lang:?}] telemetry text '{txt}' leaked Rust debug/clutter '{debug_noise}'"
+                );
+            }
+            for bad_lang in *forbidden_lang_strs {
+                assert!(
+                    !txt.contains(bad_lang),
+                    "[{lang:?}] cross-language leak '{bad_lang}' in telemetry text '{txt}'"
+                );
+            }
+        }
+
+        // Verify zero egui_phosphor glyphs in Monospace shapes
+        fn assert_no_phosphor_in_mono(shape: &egui::epaint::Shape) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(assert_no_phosphor_in_mono),
+                egui::epaint::Shape::Text(ts) => {
+                    let is_mono = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.font_id.family == egui::FontFamily::Monospace);
+                    if is_mono {
+                        for ch in ts.galley.text().chars() {
+                            assert!(
+                                !('\u{E000}'..='\u{F8FF}').contains(&ch),
+                                "Phosphor PUA glyph U+{:04X} found in Monospace text '{}'",
+                                ch as u32,
+                                ts.galley.text()
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &shapes {
+            assert_no_phosphor_in_mono(&cs.shape);
+        }
+    }
+
+    // 3. Top bar non-overlap at 1280px, 1440px, 1920px & single server name
+    for (win_w, win_h) in [(1280.0_f32, 720.0_f32), (1440.0, 900.0), (1920.0, 1080.0)] {
+        for lang in [UiLang::Zh, UiLang::En] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut settings = PlayerSettings::default();
+            let mut state = TheaterPlayerState {
+                active: true,
+                server_id: server.id.clone(),
+                item_id: "ep-1".into(),
+                title: "新世纪福音战士：终极测试篇 · S01E01 - 1280/1440/1920 顶栏无重叠验收".into(),
+                subtitle: server.name.clone(),
+                mpv_state: base_mpv.clone(),
+                server_ping_ms: Some(1411),
+                ..Default::default()
+            };
+
+            let mut shapes = Vec::new();
+            for step in 0..=2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(win_w, win_h),
+                        )),
+                        time: Some(step as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = render_theater_overlay(
+                            ui,
+                            &tokens,
+                            lang,
+                            &mut settings,
+                            Some(&server),
+                            &mut state,
+                            &mut textures,
+                            rt.handle(),
+                            &bus,
+                            &thumbnails,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+
+            let texts = collect_text_shapes(&shapes);
+            let top_texts: Vec<_> = texts
+                .iter()
+                .filter(|(r, _, col, _)| r.max.y <= 70.0 && col.a() >= 180)
+                .collect();
+
+            let right_min_x = top_texts
+                .iter()
+                .filter(|(r, t, _, _)| t.contains("1411ms") || r.min.x > win_w * 0.65)
+                .map(|(r, ..)| r.min.x)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                right_min_x.is_finite(),
+                "[{win_w}x{win_h} {lang:?}] right cluster not found"
+            );
+
+            assert!(
+                top_texts.iter().any(|(_, t, _, _)| t == &state.title),
+                "[{win_w}x{win_h} {lang:?}] title truncated prematurely"
+            );
+            for (r, t, _, _) in &top_texts {
+                if !t.contains("1411ms") && r.min.x < win_w * 0.65 {
+                    assert!(
+                        r.max.x < right_min_x - 4.0,
+                        "[{win_w}x{win_h} {lang:?}] left topbar text '{t}' ({r:?}) overlapped right cluster (min_x={right_min_x})"
+                    );
+                }
+            }
+
+            let srv_count = top_texts
+                .iter()
+                .filter(|(_, t, _, _)| t.contains("UHD 影院集群"))
+                .count();
+            assert_eq!(
+                srv_count, 1,
+                "[{win_w}x{win_h} {lang:?}] server name must appear exactly ONCE in top bar, found {srv_count}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

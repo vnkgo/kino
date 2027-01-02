@@ -3,10 +3,8 @@ use crate::ui::texture_cache::cover_uv_rect;
 use crate::ui::theme::{radii, ThemeTokens};
 use crate::ui::widgets::{ease_out_cubic, paint_icon};
 use egui::epaint::{CornerRadius, Mesh, Shape, Stroke, StrokeKind};
-use egui::{
-    Color32, CursorIcon, FontFamily, FontId, Image, Label, Rect, RichText, Sense, Ui, pos2, vec2,
-};
-use egui_phosphor::regular;
+use egui::{Color32, CursorIcon, Image, Label, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui_phosphor::{fill, regular};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +39,8 @@ pub struct PosterCardConfig<'a> {
     pub quick_play_enabled: bool,
     pub is_person: bool,
     pub last_watched_at_ms: Option<u64>,
+    /// When true (Home `slothUI` shelves), omit resting `1px` border and only show subtle monochrome ring on hover/focus.
+    pub borderless: bool,
 }
 
 impl<'a> PosterCardConfig<'a> {
@@ -54,6 +54,26 @@ impl<'a> PosterCardConfig<'a> {
             quick_play_enabled: true,
             is_person: false,
             last_watched_at_ms: None,
+            borderless: false,
+        }
+    }
+}
+
+/// Configuration for a borderless `16:9` bottom-gradient episode strip card (Detail View).
+pub struct EpisodeStripCardConfig<'a> {
+    pub item: &'a Value,
+    pub width: f32,
+    pub is_focused: bool,
+    pub quick_play_enabled: bool,
+}
+
+impl<'a> EpisodeStripCardConfig<'a> {
+    pub fn new(item: &'a Value, width: f32) -> Self {
+        Self {
+            item,
+            width,
+            is_focused: false,
+            quick_play_enabled: true,
         }
     }
 }
@@ -353,6 +373,8 @@ pub fn render_poster_card(
 
         if ui.is_rect_visible(art_rect) {
             let painter = ui.painter();
+            let ppp = painter.pixels_per_point().max(1.0);
+            let snap_px = |p: egui::Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
 
             // 1. Artwork with subtle inward UV zoom on hover, or monochrome gradient placeholder
             if let Some((tex_id, tex_size)) = texture {
@@ -447,16 +469,11 @@ pub fn render_poster_card(
                     }
                 });
             if let Some((badge_text, bg, border_col, fg)) = left_badge {
-                let galley = painter.layout_no_wrap(
-                    badge_text.to_string(),
-                    FontId::new(11.0, FontFamily::Monospace),
-                    fg,
-                );
-                let badge_w = (galley.size().x + 12.0).min(art_w * 0.68);
-                let badge_rect = Rect::from_min_size(
-                    art_rect.min + vec2(8.0, 8.0),
-                    vec2(badge_w, 20.0),
-                );
+                let badge_font = crate::ui::fonts::medium_font(10.5);
+                let galley = painter.layout_no_wrap(badge_text.to_string(), badge_font, fg);
+                let badge_w = (galley.size().x + 12.0).ceil().min(art_w * 0.68);
+                let badge_min = snap_px(art_rect.min + vec2(8.0, 8.0));
+                let badge_rect = Rect::from_min_size(badge_min, vec2(badge_w, 20.0));
                 painter.rect(
                     badge_rect,
                     CornerRadius::same(badge_rounding),
@@ -464,14 +481,16 @@ pub fn render_poster_card(
                     Stroke::new(1.0, border_col),
                     StrokeKind::Inside,
                 );
-                painter.galley(
-                    pos2(
+                let text_pos = if galley.mesh_bounds.is_positive() {
+                    let center = pos2(badge_rect.center().x, badge_rect.center().y);
+                    snap_px(center - galley.mesh_bounds.center().to_vec2())
+                } else {
+                    snap_px(pos2(
                         badge_rect.min.x + 6.0,
                         badge_rect.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
-                    fg,
-                );
+                    ))
+                };
+                painter.galley(text_pos, galley, fg);
             }
 
             // 4. Top-right badges (Watched check / Unplayed count pill / Rating ★ 9.4)
@@ -500,14 +519,12 @@ pub fn render_poster_card(
                 let label = unplayed_count.to_string();
                 let galley = painter.layout_no_wrap(
                     label,
-                    FontId::new(11.0, FontFamily::Monospace),
+                    crate::ui::fonts::medium_font(10.5),
                     tokens.on_primary,
                 );
-                let w = (galley.size().x + 12.0).max(20.0);
-                let r = Rect::from_min_size(
-                    pos2(right_cursor_x - w, art_rect.min.y + 8.0),
-                    vec2(w, 20.0),
-                );
+                let w = (galley.size().x + 12.0).ceil().max(20.0);
+                let r_min = snap_px(pos2(right_cursor_x - w, art_rect.min.y + 8.0));
+                let r = Rect::from_min_size(r_min, vec2(w, 20.0));
                 painter.rect(
                     r,
                     CornerRadius::same(badge_rounding),
@@ -515,14 +532,15 @@ pub fn render_poster_card(
                     Stroke::new(1.0, badge_border_light),
                     StrokeKind::Inside,
                 );
-                painter.galley(
-                    pos2(
+                let text_pos = if galley.mesh_bounds.is_positive() {
+                    snap_px(r.center() - galley.mesh_bounds.center().to_vec2())
+                } else {
+                    snap_px(pos2(
                         r.center().x - galley.size().x * 0.5,
                         r.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
-                    tokens.on_primary,
-                );
+                    ))
+                };
+                painter.galley(text_pos, galley, tokens.on_primary);
                 right_cursor_x -= w + 4.0;
             }
 
@@ -532,14 +550,17 @@ pub fn render_poster_card(
                     let text = format!("{rating:.1}");
                     let galley = painter.layout_no_wrap(
                         text,
-                        FontId::new(11.0, FontFamily::Monospace),
+                        crate::ui::fonts::medium_font(10.5),
                         star_col,
                     );
-                    let w = galley.size().x + 24.0;
-                    let r = Rect::from_min_size(
-                        pos2(right_cursor_x - w, art_rect.min.y + 8.0),
-                        vec2(w, 20.0),
+                    let star_galley = painter.layout_no_wrap(
+                        fill::STAR.to_string(),
+                        crate::ui::fonts::icon_fill_font(10.5),
+                        star_col,
                     );
+                    let w = (galley.size().x + 24.0).ceil();
+                    let r_min = snap_px(pos2(right_cursor_x - w, art_rect.min.y + 8.0));
+                    let r = Rect::from_min_size(r_min, vec2(w, 20.0));
                     painter.rect(
                         r,
                         CornerRadius::same(badge_rounding),
@@ -547,12 +568,24 @@ pub fn render_poster_card(
                         Stroke::new(1.0, badge_border_light),
                         StrokeKind::Inside,
                     );
-                    paint_icon(ui, pos2(r.min.x + 10.0, r.center().y), regular::STAR, 10.5, star_col);
-                    painter.galley(
-                        pos2(r.min.x + 18.0, r.center().y - galley.size().y * 0.5),
-                        galley,
-                        star_col,
-                    );
+                    let star_center = pos2(r.min.x + 10.5, r.center().y);
+                    let star_pos = if star_galley.mesh_bounds.is_positive() {
+                        snap_px(star_center - star_galley.mesh_bounds.center().to_vec2())
+                    } else {
+                        snap_px(star_center - star_galley.size() * 0.5)
+                    };
+                    painter.galley(star_pos, star_galley, star_col);
+
+                    let text_center = pos2(r.min.x + 17.5 + galley.size().x * 0.5, r.center().y);
+                    let text_pos = if galley.mesh_bounds.is_positive() {
+                        snap_px(text_center - galley.mesh_bounds.center().to_vec2())
+                    } else {
+                        snap_px(pos2(
+                            r.min.x + 17.5,
+                            r.center().y - galley.size().y * 0.5,
+                        ))
+                    };
+                    painter.galley(text_pos, galley, star_col);
                 }
             }
 
@@ -575,15 +608,28 @@ pub fn render_poster_card(
                 painter.rect_filled(bar_fg, CornerRadius::same(2), tokens.primary);
             }
 
-            // 6. Card border: 1.0px tokens.border at rest -> 1.5px tokens.primary on hover/focus
-            let border_w = egui::lerp(1.0..=1.5, hover_t);
-            let border_col = tokens.border.lerp_to_gamma(tokens.primary, hover_t);
-            painter.rect_stroke(
-                art_rect,
-                CornerRadius::same(rounding),
-                Stroke::new(border_w, border_col),
-                StrokeKind::Inside,
-            );
+            // 6. Card border: borderless omits resting 1px stroke; bordered uses 1.0px tokens.border -> 1.5px tokens.primary
+            if cfg.borderless {
+                if hover_t > 0.001 {
+                    let border_w = egui::lerp(0.6..=1.5, hover_t);
+                    let border_col = tokens.primary.gamma_multiply(hover_t);
+                    painter.rect_stroke(
+                        art_rect,
+                        CornerRadius::same(rounding),
+                        Stroke::new(border_w, border_col),
+                        StrokeKind::Inside,
+                    );
+                }
+            } else {
+                let border_w = egui::lerp(1.0..=1.5, hover_t);
+                let border_col = tokens.border.lerp_to_gamma(tokens.primary, hover_t);
+                painter.rect_stroke(
+                    art_rect,
+                    CornerRadius::same(rounding),
+                    Stroke::new(border_w, border_col),
+                    StrokeKind::Inside,
+                );
+            }
 
             // 7. Hover quick-play circle with smooth scale & fade
             if can_quick_play && (hovered || hover_t > 0.01) {
@@ -632,9 +678,13 @@ pub fn render_poster_card(
             ui.spacing_mut().item_spacing.y = 2.0;
 
             ui.add(
-                Label::new(RichText::new(item_name).size(14.0).strong().color(tokens.text))
-                    .truncate()
-                    .selectable(false),
+                Label::new(
+                    RichText::new(item_name)
+                        .font(crate::ui::fonts::medium_font(13.0))
+                        .color(tokens.text),
+                )
+                .truncate()
+                .selectable(false),
             );
 
             let subtitle = if cfg.is_person {
@@ -672,6 +722,244 @@ pub fn render_poster_card(
             });
         });
     });
+
+    action
+}
+
+/// Render a borderless `16:9` bottom-gradient episode card (`12px` radius) with title overlaid inside
+/// the bottom gradient so Hero + Underline Season Tabs + Episode Strip fit cleanly on a single screen.
+pub fn render_borderless_episode_card(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: UiLang,
+    cfg: &EpisodeStripCardConfig<'_>,
+    texture: Option<(egui::TextureId, [u32; 2])>,
+) -> PosterCardAction {
+    let art_w = cfg.width.max(120.0);
+    let art_h = PosterAspect::Landscape16x9.art_height(art_w);
+    let rounding: u8 = radii::MD as u8; // 12px
+    let badge_rounding: u8 = radii::SM as u8;
+    let badge_bg_dark = Color32::from_rgba_unmultiplied(10, 10, 12, 208);
+    let badge_border_light = Color32::from_rgba_unmultiplied(255, 255, 255, 40);
+    let fg_light = Color32::from_rgb(245, 245, 247);
+
+    let ep_num = cfg
+        .item
+        .get("IndexNumber")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let season_num = cfg
+        .item
+        .get("ParentIndexNumber")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let raw_name = item_str(cfg.item, "Name");
+    let display_title = if raw_name.is_empty() {
+        format!("E{ep_num}")
+    } else {
+        format!("E{ep_num}: {raw_name}")
+    };
+
+    let mut action = PosterCardAction::None;
+    let (art_rect, art_resp) = ui.allocate_exact_size(vec2(art_w, art_h), Sense::click());
+    let art_resp = art_resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = art_resp.hovered() || art_resp.has_focus() || ui.rect_contains_pointer(art_rect);
+    let hover_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        art_resp.id.with("ep_strip_hover"),
+        hovered,
+        0.14,
+    ));
+
+    if ui.is_rect_visible(art_rect) {
+        let painter = ui.painter();
+        let ppp = painter.pixels_per_point().max(1.0);
+        let snap_px = |p: egui::Pos2| pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
+
+        if let Some((tex_id, tex_size)) = texture {
+            let base_uv = cover_uv_rect(tex_size, vec2(art_w, art_h));
+            let uv = if hover_t > 0.001 {
+                let zoom = 1.0 + 0.03 * hover_t;
+                let center = base_uv.center();
+                let half = base_uv.size() * (0.5 / zoom);
+                Rect::from_center_size(center, half * 2.0)
+            } else {
+                base_uv
+            };
+            Image::from_texture((tex_id, vec2(art_w, art_h)))
+                .uv(uv)
+                .corner_radius(CornerRadius::same(rounding))
+                .paint_at(ui, art_rect);
+        } else {
+            painter.rect_filled(
+                art_rect,
+                CornerRadius::same(rounding),
+                tokens.poster_placeholder_bottom,
+            );
+            paint_card_vertical_gradient(
+                ui,
+                art_rect.shrink(1.0),
+                tokens.poster_placeholder_top,
+                tokens.poster_placeholder_bottom,
+            );
+            paint_icon(
+                ui,
+                art_rect.center() - vec2(0.0, 6.0),
+                regular::FILM_STRIP,
+                22.0,
+                tokens.muted.gamma_multiply(0.55),
+            );
+        }
+
+        // Bottom 48% smooth dark gradient for crisp white title overlay regardless of Dark/Light theme
+        let grad_h = (art_h * 0.48).max(46.0).min(art_h);
+        let grad_rect = Rect::from_min_max(
+            pos2(art_rect.min.x, art_rect.max.y - grad_h),
+            art_rect.max,
+        );
+        paint_card_vertical_gradient(
+            ui,
+            grad_rect,
+            Color32::TRANSPARENT,
+            Color32::from_rgba_unmultiplied(10, 10, 12, 218),
+        );
+
+        // Top-left episode code micro-badge (e.g., S1E1)
+        let code = format!("S{season_num}E{ep_num}");
+        let code_galley =
+            painter.layout_no_wrap(code, crate::ui::fonts::medium_font(10.0), fg_light);
+        let code_w = (code_galley.size().x + 10.0).ceil();
+        let code_rect = Rect::from_min_size(
+            snap_px(art_rect.min + vec2(8.0, 8.0)),
+            vec2(code_w, 18.0),
+        );
+        painter.rect(
+            code_rect,
+            CornerRadius::same(badge_rounding),
+            badge_bg_dark,
+            Stroke::new(1.0, badge_border_light),
+            StrokeKind::Inside,
+        );
+        let code_pos = if code_galley.mesh_bounds.is_positive() {
+            snap_px(code_rect.center() - code_galley.mesh_bounds.center().to_vec2())
+        } else {
+            snap_px(code_rect.center() - code_galley.size() * 0.5)
+        };
+        painter.galley(code_pos, code_galley, fg_light);
+
+        // Top-right watched checkmark
+        let played = cfg
+            .item
+            .get("UserData")
+            .and_then(|u| u.get("Played"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if played {
+            let c = pos2(art_rect.max.x - 16.0, art_rect.min.y + 17.0);
+            painter.circle(
+                c,
+                9.0,
+                tokens.success,
+                Stroke::new(1.0, badge_border_light),
+            );
+            paint_icon(ui, c, regular::CHECK, 10.5, tokens.on_primary);
+        }
+
+        // Overlaid title inside bottom gradient (above optional 3px progress bar)
+        let frac = played_progress_fraction(cfg.item);
+        let has_progress = frac > 0.01 && frac < 0.98;
+        let title_bottom_pad = if has_progress { 11.0 } else { 8.0 };
+        let max_title_w = (art_w - 20.0).max(40.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            display_title,
+            crate::ui::fonts::medium_font(12.5),
+            fg_light,
+        );
+        job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(max_title_w);
+        let title_galley = painter.layout_job(job);
+        let title_pos = snap_px(pos2(
+            art_rect.min.x + 10.0,
+            art_rect.max.y - title_bottom_pad - title_galley.size().y,
+        ));
+        painter.galley(title_pos, title_galley, fg_light);
+
+        if has_progress {
+            let bar_bg = Rect::from_min_max(
+                pos2(art_rect.min.x + 8.0, art_rect.max.y - 5.0),
+                pos2(art_rect.max.x - 8.0, art_rect.max.y - 2.0),
+            );
+            painter.rect_filled(
+                bar_bg,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+            );
+            let bar_fg = Rect::from_min_max(
+                bar_bg.min,
+                pos2(bar_bg.min.x + bar_bg.width() * frac, bar_bg.max.y),
+            );
+            painter.rect_filled(bar_fg, CornerRadius::same(2), fg_light);
+        }
+
+        // Borderless at rest; crisp 1.5px monochrome ring when focused or hovered
+        if cfg.is_focused {
+            painter.rect_stroke(
+                art_rect,
+                CornerRadius::same(rounding),
+                Stroke::new(1.5, tokens.primary),
+                StrokeKind::Inside,
+            );
+        } else if hover_t > 0.001 {
+            let bw = egui::lerp(0.6..=1.5, hover_t);
+            painter.rect_stroke(
+                art_rect,
+                CornerRadius::same(rounding),
+                Stroke::new(bw, tokens.primary.gamma_multiply(hover_t)),
+                StrokeKind::Inside,
+            );
+        }
+
+        // Hover quick-play frosted circle
+        if cfg.quick_play_enabled && (hovered || hover_t > 0.01) {
+            let btn_center = art_rect.center() - vec2(0.0, 4.0);
+            let btn_rect = Rect::from_center_size(btn_center, vec2(34.0, 34.0));
+            let play_resp = ui
+                .interact(
+                    btn_rect,
+                    ui.scope_id().with(("ep_quick_play", item_str(cfg.item, "Id"))),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tr(lang, "立即内置 MPV 播放", "Quick Play in MPV"));
+            let radius = 14.0 + 3.0 * hover_t;
+            let fill = if play_resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, (72.0 * hover_t).round() as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, (44.0 * hover_t).round() as u8)
+            };
+            painter.circle(
+                btn_center,
+                radius,
+                fill,
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 * hover_t).round() as u8),
+                ),
+            );
+            paint_icon(
+                ui,
+                btn_center + vec2(1.0, 0.0),
+                regular::PLAY,
+                14.0 * (0.85 + 0.15 * hover_t),
+                fg_light.gamma_multiply(hover_t.max(0.02)),
+            );
+            if play_resp.clicked() {
+                action = PosterCardAction::PlayNow;
+            }
+        }
+    }
+
+    if action == PosterCardAction::None && art_resp.clicked() {
+        action = PosterCardAction::OpenDetail;
+    }
 
     action
 }
@@ -1001,5 +1289,113 @@ mod tests {
                 assert!(tess_mesh_count > 0, "{mode:?} {aspect:?} must produce tessellated meshes");
             }
         }
+    }
+
+    #[test]
+    fn borderless_poster_and_episode_strip_cards_omit_rest_border() {
+        let ctx = egui::Context::default();
+        let tokens = ThemeTokens::for_mode(ThemeMode::Dark);
+        let movie = json!({
+            "Id": "m-borderless-1",
+            "Name": "Borderless Film",
+            "Type": "Movie",
+            "ProductionYear": 2025,
+            "CommunityRating": 8.8
+        });
+
+        let mut cfg = PosterCardConfig::new("srv-1", &movie, 160.0, PosterAspect::Portrait2x3);
+        assert!(!cfg.borderless, "PosterCardConfig::new must default borderless=false");
+        cfg.borderless = true;
+
+        let mut out_idle = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let act = render_poster_card(ui, &tokens, UiLang::En, &cfg, None);
+                assert_eq!(act, PosterCardAction::None);
+            },
+        );
+        out_idle.textures_delta.clear();
+        let has_rest_border = out_idle.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                    && r.stroke == Stroke::new(1.0, tokens.border)
+            )
+        });
+        assert!(!has_rest_border, "borderless=true must emit Stroke::NONE at rest");
+
+        // Hovered borderless card still renders 1.5px tokens.primary ring after animation settles
+        let mut out_hover = egui::FullOutput::default();
+        for (idx, t) in [0.05, 0.15, 0.30].into_iter().enumerate() {
+            let events = if idx == 0 {
+                vec![egui::Event::PointerMoved(pos2(80.0, 80.0))]
+            } else {
+                vec![]
+            };
+            out_hover = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_poster_card(ui, &tokens, UiLang::En, &cfg, None);
+                },
+            );
+            out_hover.textures_delta.clear();
+        }
+        let has_hover_ring = out_hover.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                    && r.stroke == Stroke::new(1.5, tokens.primary)
+            )
+        });
+        assert!(has_hover_ring, "borderless hovered card must still render 1.5px tokens.primary ring");
+
+        // Borderless 16:9 episode strip card: exact 16:9 height, no +48px caption, focused ring
+        let episode = json!({
+            "Id": "ep-1",
+            "Name": "Angel Attack",
+            "Type": "Episode",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "RunTimeTicks": 14_400_000_000_u64,
+            "UserData": { "PlaybackPositionTicks": 7_200_000_000_u64 }
+        });
+        let mut ep_cfg = EpisodeStripCardConfig::new(&episode, 224.0);
+        ep_cfg.is_focused = true;
+        let mut alloc_rect = Rect::NOTHING;
+        let mut out_ep = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(0.35),
+                ..Default::default()
+            },
+            |ui| {
+                alloc_rect = ui
+                    .scope(|ui| {
+                        let _ = render_borderless_episode_card(ui, &tokens, UiLang::En, &ep_cfg, None);
+                    })
+                    .response
+                    .rect;
+            },
+        );
+        out_ep.textures_delta.clear();
+        assert!((alloc_rect.width() - 224.0).abs() <= 0.5);
+        assert!((alloc_rect.height() - 126.0).abs() <= 0.5);
+        let has_focused_ep_ring = out_ep.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.corner_radius == CornerRadius::same(12)
+                    && r.stroke == Stroke::new(1.5, tokens.primary)
+            )
+        });
+        assert!(has_focused_ep_ring, "focused episode strip card must render 1.5px tokens.primary ring");
     }
 }
