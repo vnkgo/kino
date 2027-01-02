@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag matching Cargo.toml (e.g. v0.1.2)"
         required: true
-        default: "v1.1.0"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -20,13 +20,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release tag
+      - name: Determine and validate strict SemVer release tag
         id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid release tag '$tag': must match strict vMAJOR.MINOR.PATCH (e.g. v0.1.2)."
+          }
+          $ver = $Matches[1]
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          if ($ver -ne $cargoVer) {
+            throw "Strict version mismatch: Git tag '$tag' ($ver) does not match Cargo.toml version '$cargoVer'."
+          }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "version=$($tag.TrimStart('v'))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -49,6 +62,7 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Kino ${{ steps.meta.outputs.tag }}
+          make_latest: true
           generate_release_notes: true
           files: |
             release/Kino-v${{ steps.meta.outputs.version }}-windows-x64.zip

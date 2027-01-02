@@ -1,11 +1,25 @@
 param(
     [switch]$NoShortcut,
     [switch]$Zip,
-    [string]$Version = "1.1.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
+$cargoToml = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Raw
+if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+    throw "Could not parse strict MAJOR.MINOR.PATCH version from Cargo.toml"
+}
+$cargoVersion = $Matches[1]
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $cargoVersion
+} else {
+    $cleanRequested = $Version.TrimStart("v")
+    if ($cleanRequested -ne $cargoVersion) {
+        throw "Strict version gate failed: requested package version '$cleanRequested' does not match Cargo.toml version '$cargoVersion'."
+    }
+    $Version = $cleanRequested
+}
 $out = Join-Path $root "release\Kino"
 
 Push-Location $root
