@@ -21,13 +21,25 @@
 
 ## 界面预览
 
-| 深色影院 · 黑白灰液态磨砂玻璃 | 浅色银白 · 原生细腻通透质感 |
+| 深色影院 · 全幅渐隐巨幕与满排继续观看 | 银白浅色 · 原生细腻通透质感 |
 | :---: | :---: |
 | ![深色首页](docs/screenshots/01_dark_home.png) | ![浅色首页](docs/screenshots/02_light_home.png) |
 
-| 详情页起播前液态玻璃选轨 & 分集条 | 进程内 `libmpv` 硬解 · 双字幕同屏 · Infuse 风遥测卡片 |
+| 16:9 媒体库封面横排与竖版海报墙 | 零重排液态玻璃浮层侧栏与筛选矩阵 |
 | :---: | :---: |
-| ![详情页](docs/screenshots/03_detail_tracks.png) | ![播放页](docs/screenshots/04_theater_mpv_hud.png) |
+| ![媒体库与海报墙](docs/screenshots/03_home_libraries_posters.png) | ![侧栏与筛选矩阵](docs/screenshots/04_library_and_sidebar.png) |
+
+| 多服跨服聚合（续播 / 追番 / 最新入库） | 详情页透明艺术字 Logo 与起播前液态玻璃选轨 |
+| :---: | :---: |
+| ![跨服聚合](docs/screenshots/05_federated_vision.png) | ![详情页](docs/screenshots/06_detail_tracks.png) |
+
+| 进程内 `libmpv` 硬解 · 双语字幕 · Infuse 风遥测卡 | 播放中 Anime4K v4 液态玻璃超分面板与剧集抽屉 |
+| :---: | :---: |
+| ![播放与遥测](docs/screenshots/07_theater_mpv_hud.png) | ![Anime4K与选集](docs/screenshots/08_theater_anime4k_episodes.png) |
+
+| 播放中双语字幕同屏 / 主次互换 / 搜字幕浮层 | 播放器硬解、HDR 色调映射与 `MiSans` 净字设置 |
+| :---: | :---: |
+| ![双字幕面板](docs/screenshots/09_theater_dualsub_popover.png) | ![播放器设置](docs/screenshots/10_settings_playback.png) |
 
 > *注：预览截图中的海报、剧照与实机播放画面均采用 **Blender Studio / Blender 基金会**出品的开源电影（《Spring 春》《Tears of Steel 钢铁之泪》《Cosmos Laundromat 宇宙洗衣店》《Sintel 辛特尔》《Big Buck Bunny 大雄兔》《Elephants Dream 大象之梦》），遵循 [Creative Commons Attribution (CC BY)](https://studio.blender.org/films/) 知识共享署名协议。*
 

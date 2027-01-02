@@ -21,13 +21,25 @@ English | [简体中文](README.zh-CN.md)
 
 ## Preview
 
-| Dark Cinema · Monochrome Liquid Glass | Silver-White Light · Frosted Surface |
+| Dark Cinema · Full-Bleed Hero & Resume | Silver-White Light · Frosted Surface |
 | :---: | :---: |
 | ![Dark Home](docs/screenshots/01_dark_home.png) | ![Light Home](docs/screenshots/02_light_home.png) |
 
-| Pre-Playback Track Picker & Episodes | In-Process `libmpv` · Dual Subtitles · Infuse-Style HUD |
+| 16:9 Media Libraries & Poster Wall | Floating Liquid Glass Sidebar & Filter Matrix |
 | :---: | :---: |
-| ![Detail View](docs/screenshots/03_detail_tracks.png) | ![Theater Player](docs/screenshots/04_theater_mpv_hud.png) |
+| ![Libraries & Posters](docs/screenshots/03_home_libraries_posters.png) | ![Library & Sidebar](docs/screenshots/04_library_and_sidebar.png) |
+
+| Federated Multi-Server Vision | Detail View · Transparent Logo & Track Picker |
+| :---: | :---: |
+| ![Federated Vision](docs/screenshots/05_federated_vision.png) | ![Detail View](docs/screenshots/06_detail_tracks.png) |
+
+| In-Process `libmpv` · Dual Subtitles · Infuse HUD | Live Anime4K v4 Popover & Episode Drawer |
+| :---: | :---: |
+| ![Theater HUD](docs/screenshots/07_theater_mpv_hud.png) | ![Anime4K & Episodes](docs/screenshots/08_theater_anime4k_episodes.png) |
+
+| Live Dual-Subtitle Switcher & Sync | Hardware Decode, HDR & Clean CJK Font Settings |
+| :---: | :---: |
+| ![Dual Subtitle Popover](docs/screenshots/09_theater_dualsub_popover.png) | ![Player Settings](docs/screenshots/10_settings_playback.png) |
 
 > *Preview screenshots feature open-source films by **Blender Studio / Blender Foundation** (**Spring**, **Tears of Steel**, **Cosmos Laundromat**, **Sintel**, **Big Buck Bunny**, and **Elephants Dream**), licensed under [Creative Commons Attribution (CC BY)](https://studio.blender.org/films/).*
 
